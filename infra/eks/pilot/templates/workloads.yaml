@@ -2,7 +2,18 @@
 {{- $apiImage := required "Set api.image to a published API image" .Values.api.image -}}
 {{- $origin := required "Set api.publicOrigin to the HTTPS proxy origin" .Values.api.publicOrigin -}}
 {{- $secret := required "Set api.mfaSecret to the existing MFA key Secret" .Values.api.mfaSecret -}}
-{{- $claim := required "Set storage.existingClaim to the retained SQLite PVC" .Values.storage.existingClaim -}}
+{{- $backend := .Values.database.backend -}}
+{{- if not (has $backend (list "sqlite" "postgres")) -}}
+{{- fail "database.backend must be sqlite or postgres" -}}
+{{- end -}}
+{{- $postgres := eq $backend "postgres" -}}
+{{- $replicas := toString .Values.api.replicas -}}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" $replicas)) (gt (int64 $replicas) 2147483647) (lt (int64 $replicas) 1) -}}
+{{- fail "api.replicas must be a positive 32-bit integer" -}}
+{{- end -}}
+{{- if and (not $postgres) (ne $replicas "1") -}}
+{{- fail "The SQLite API requires api.replicas=1" -}}
+{{- end -}}
 {{- if not (regexMatch "^https://[A-Za-z0-9.-]+(:[1-9][0-9]{0,4})?$" $origin) -}}
 {{- fail "api.publicOrigin must be a bare HTTPS origin without a path" -}}
 {{- end -}}
@@ -10,7 +21,9 @@
 {{- if and $relay (ne .Release.Namespace "wss") -}}
 {{- fail "The relay uses the Terraform Pod Identity in the wss namespace" -}}
 {{- end -}}
-{{- $account := ternary "wss-outbox" (printf "%s-api" $name) $relay -}}
+{{- $sidecar := and $relay (not $postgres) -}}
+{{- $account := ternary "wss-outbox" (printf "%s-api" $name) $sidecar -}}
+{{- $ca := .Values.database.caConfigMap -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -24,9 +37,9 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
 spec:
-  replicas: 1
+  replicas: {{ $replicas }}
   strategy:
-    type: Recreate
+    type: {{ ternary "RollingUpdate" "Recreate" $postgres }}
   selector:
     matchLabels:
       app.kubernetes.io/name: world-souk-shop
@@ -65,8 +78,12 @@ spec:
               value: 0.0.0.0
             - name: WSS_PORT
               value: '3000'
+            {{- if $postgres }}
+            {{- include "world-souk-pilot.postgres-env" (dict "secret" (required "Set database.apiSecret for PostgreSQL" .Values.database.apiSecret) "ca" $ca) | nindent 12 }}
+            {{- else }}
             - name: WSS_DB
               value: /data/world-souk.sqlite
+            {{- end }}
             - name: WSS_PUBLIC_ORIGIN
               value: {{ $origin | quote }}
             - name: WSS_REQUIRE_ADMIN_MFA
@@ -96,56 +113,29 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
           resources: {{- toYaml .Values.api.resources | nindent 12 }}
+          {{- if not $postgres }}
           volumeMounts:
             - name: data
               mountPath: /data
-        {{- if $relay }}
-        - name: outbox
-          image: {{ required "Set relay.image when enabling the relay" .Values.relay.image | quote }}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          env:
-            - name: WSS_DB
-              value: /data/world-souk.sqlite
-            - name: WSS_KAFKA_SECURITY
-              value: iam
-            - name: WSS_KAFKA_BROKERS
-              value: {{ required "Set relay.brokers to the private MSK bootstrap brokers" .Values.relay.brokers | quote }}
-            - name: WSS_KAFKA_AWS_REGION
-              value: {{ required "Set relay.region to the MSK region" .Values.relay.region | quote }}
-            - name: WSS_KAFKA_TOPIC
-              value: {{ .Values.relay.topic | quote }}
-            - name: WSS_OUTBOX_HEALTH_FILE
-              value: /tmp/wss-outbox-alive
-          startupProbe:
-            exec:
-              command: [node, src/outbox-worker.mjs, --health]
-            periodSeconds: 5
-            failureThreshold: 24
-          livenessProbe:
-            exec:
-              command: [node, src/outbox-worker.mjs, --health]
-            periodSeconds: 30
-            timeoutSeconds: 5
-          resources: {{- toYaml .Values.relay.resources | nindent 12 }}
+          {{- else if $ca }}
           volumeMounts:
-            - name: data
-              mountPath: /data
-            - name: relay-tmp
-              mountPath: /tmp
+            {{- include "world-souk-pilot.postgres-ca-mount" . | nindent 12 }}
+          {{- end }}
+        {{- if $sidecar }}
+        {{- include "world-souk-pilot.relay-container" (dict "relay" .Values.relay "postgres" false) | nindent 8 }}
         {{- end }}
+      {{- if not $postgres }}
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: {{ $claim | quote }}
-        {{- if $relay }}
-        - name: relay-tmp
-          emptyDir:
-            sizeLimit: 32Mi
+            claimName: {{ required "Set storage.existingClaim to the retained SQLite PVC" .Values.storage.existingClaim | quote }}
+        {{- if $sidecar }}
+        {{- include "world-souk-pilot.relay-tmp" . | nindent 8 }}
         {{- end }}
+      {{- else if $ca }}
+      volumes:
+        {{- include "world-souk-pilot.postgres-ca" $ca | nindent 8 }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

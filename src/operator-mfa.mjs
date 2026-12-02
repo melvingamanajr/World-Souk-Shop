@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { transaction } from './database.mjs';
+import { asDataStore } from './data-store.mjs';
 import { HttpError } from './http-error.mjs';
 
 const issuer = 'World Souk & Shop';
@@ -111,12 +111,13 @@ function recoveryHash(userId, code) {
 
 const codeInput = value => typeof value === 'string' && value.length <= 64 ? value.trim() : '';
 
-export function createOperatorMfa(db, { key, clock = Date.now } = {}) {
+export function createOperatorMfa(database, { key, clock = Date.now } = {}) {
+  const db = asDataStore(database);
   if (key !== undefined && (!Buffer.isBuffer(key) || key.length !== 32)) throw new TypeError('Pass a 32-byte operator MFA key.');
   const encryptionKey = key ? Buffer.from(key) : null;
-  const administrator = db.prepare("SELECT email FROM users WHERE id = ? AND role = 'ADMIN' AND id <> 'demo-admin'");
+  const administrator = db.prepare("SELECT email FROM users WHERE id = ? AND role = 'ADMIN'");
   const factorByUser = db.prepare(`SELECT m.secret_envelope, m.last_used_step FROM operator_mfa m
-    JOIN users u ON u.id = m.user_id WHERE m.user_id = ? AND u.role = 'ADMIN' AND u.id <> 'demo-admin'`);
+    JOIN users u ON u.id = m.user_id WHERE m.user_id = ? AND u.role = 'ADMIN'`);
   const saveFactor = db.prepare(`INSERT INTO operator_mfa(user_id,secret_envelope,last_used_step,enrolled_at_ms) VALUES (?,?,?,?)
     ON CONFLICT(user_id) DO UPDATE SET secret_envelope = excluded.secret_envelope,
       last_used_step = excluded.last_used_step, enrolled_at_ms = excluded.enrolled_at_ms`);
@@ -128,8 +129,8 @@ export function createOperatorMfa(db, { key, clock = Date.now } = {}) {
   const revokeSessions = db.prepare('DELETE FROM sessions WHERE user_id = ?');
   const audit = db.prepare('INSERT INTO operator_mfa_audit(user_id,action,occurred_at_ms) VALUES (?,?,?)');
 
-  function requireAdministrator(userId) {
-    const operator = administrator.get(userId);
+  async function requireAdministrator(userId) {
+    const operator = userId === 'demo-admin' ? undefined : await administrator.get(userId);
     if (!operator) throw new HttpError(404, 'Operator account not found.', 'OPERATOR_NOT_FOUND');
     return operator;
   }
@@ -141,10 +142,10 @@ export function createOperatorMfa(db, { key, clock = Date.now } = {}) {
   }
 
   return {
-    isEnrolled(userId) { return Boolean(factorByUser.get(userId)); },
-    prepareEnrollment(userId) {
+    async isEnrolled(userId) { return userId !== 'demo-admin' && Boolean(await factorByUser.get(userId)); },
+    async prepareEnrollment(userId) {
       if (!encryptionKey) throw unavailable();
-      const { email } = requireAdministrator(userId);
+      const { email } = await requireAdministrator(userId);
       const seed = randomBytes(seedBytes);
       const secret = encodeSeed(seed);
       seed.fill(0);
@@ -152,33 +153,34 @@ export function createOperatorMfa(db, { key, clock = Date.now } = {}) {
       const parameters = new URLSearchParams({ secret, issuer, algorithm: 'SHA1', digits: '6', period: '30' });
       return { secret, uri: `otpauth://totp/${label}?${parameters}` };
     },
-    enroll(userId, { secret, code, replaceExisting = true }) {
+    async enroll(userId, { secret, code, replaceExisting = true }) {
       if (!encryptionKey) throw unavailable();
       const seed = decodeSeed(secret);
       try {
-        return transaction(db, () => {
-          requireAdministrator(userId);
+        return await db.transaction(async () => {
+          await requireAdministrator(userId);
           const timestamp = now();
           const step = matchingStep(seed, codeInput(code), timestamp);
           if (step === null) throw new HttpError(422, 'Enter a current code from the authenticator.', 'INVALID_MFA_CODE');
-          const replacing = Boolean(factorByUser.get(userId));
+          const replacing = Boolean(await factorByUser.get(userId));
           if (replacing && !replaceExisting) throw new HttpError(409, 'The operator already has an authenticator.', 'MFA_ALREADY_ENROLLED');
           const recoveryCodes = Array.from({ length: 10 }, randomRecoveryCode);
-          saveFactor.run(userId, sealSeed(encryptionKey, seed, userId), step, timestamp);
-          deleteRecoveryCodes.run(userId);
-          for (const recoveryCode of recoveryCodes) saveRecoveryCode.run(userId, recoveryHash(userId, recoveryCode));
-          revokeSessions.run(userId);
-          audit.run(userId, replacing ? 'ROTATED' : 'ENROLLED', timestamp);
+          await saveFactor.run(userId, sealSeed(encryptionKey, seed, userId), step, timestamp);
+          await deleteRecoveryCodes.run(userId);
+          for (const recoveryCode of recoveryCodes) await saveRecoveryCode.run(userId, recoveryHash(userId, recoveryCode));
+          await revokeSessions.run(userId);
+          await audit.run(userId, replacing ? 'ROTATED' : 'ENROLLED', timestamp);
           return { recoveryCodes };
         });
       } finally {
         seed.fill(0);
       }
     },
-    consume(userId, value) {
+    async consume(userId, value) {
+      if (userId === 'demo-admin') return false;
       const code = codeInput(value);
-      const verify = () => {
-        const factor = factorByUser.get(userId);
+      const verify = async () => {
+        const factor = await factorByUser.get(userId);
         if (!factor) return false;
         if (!encryptionKey) throw unavailable();
         const hash = recoveryHash(userId, code);
@@ -187,20 +189,20 @@ export function createOperatorMfa(db, { key, clock = Date.now } = {}) {
         try {
           const timestamp = now();
           if (hash) {
-            if (!consumeRecovery.run(timestamp, userId, hash).changes) return false;
-            revokeSessions.run(userId);
-            audit.run(userId, 'RECOVERY_USED', timestamp);
+            if (!(await consumeRecovery.run(timestamp, userId, hash)).changes) return false;
+            await revokeSessions.run(userId);
+            await audit.run(userId, 'RECOVERY_USED', timestamp);
             return 'recovery';
           }
           const step = matchingStep(seed, code, timestamp);
           if (step === null || step <= factor.last_used_step) return false;
-          return advanceStep.run(step, userId, step).changes ? 'totp' : false;
+          return (await advanceStep.run(step, userId, step)).changes ? 'totp' : false;
         } finally {
           seed.fill(0);
         }
       };
       // Participate in the sign-in transaction so the proof and new session commit together.
-      return db.isTransaction ? verify() : transaction(db, verify);
+      return db.inTransaction ? verify() : db.transaction(verify);
     }
   };
 }

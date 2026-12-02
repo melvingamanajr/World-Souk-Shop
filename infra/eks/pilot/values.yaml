@@ -2,6 +2,7 @@ api:
   image: ''
   publicOrigin: ''
   mfaSecret: ''
+  replicas: 1
   resources:
     requests:
       cpu: 100m
@@ -12,8 +13,14 @@ api:
 storage:
   existingClaim: ''
 
+database:
+  backend: sqlite
+  apiSecret: ''
+  caConfigMap: ''
+
 relay:
   enabled: false
+  databaseSecret: ''
   image: ''
   brokers: ''
   region: ''

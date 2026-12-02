@@ -1,18 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { transaction } from './database.mjs'
+import { asDataStore } from './data-store.mjs'
 import { HttpError } from './http-error.mjs'
 
 export { transaction } from './database.mjs'
 
 const ISO_NOW = () => new Date().toISOString()
+const PUBLIC_PRODUCTS = 'p.active = TRUE AND m.verified = TRUE'
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const PRICES = {
-  featured: 'p.featured DESC, p.rowid',
-  'price-low': 'p.retail_price_cents ASC, p.rowid',
-  'price-asc': 'p.retail_price_cents ASC, p.rowid',
-  'price-high': 'p.retail_price_cents DESC, p.rowid',
-  'price-desc': 'p.retail_price_cents DESC, p.rowid',
-  rating: 'p.rating DESC, p.rowid',
-  name: 'p.title COLLATE NOCASE ASC, p.rowid',
+  featured: 'p.featured DESC',
+  'price-low': 'p.retail_price_cents ASC',
+  'price-asc': 'p.retail_price_cents ASC',
+  'price-high': 'p.retail_price_cents DESC',
+  'price-desc': 'p.retail_price_cents DESC',
+  rating: 'p.rating DESC',
+  name: 'lower(p.title) ASC',
 }
 const PRODUCT_SELECT = `
   SELECT p.*, m.name AS manufacturer_name, m.country, m.verified
@@ -25,14 +27,24 @@ const POOL_SELECT = `
   FROM pools AS po
   JOIN products AS p ON po.product_id = p.id
   JOIN manufacturers AS m ON p.manufacturer_id = m.id
-  WHERE p.active = 1 AND m.verified = 1
+  WHERE ${PUBLIC_PRODUCTS}
 `
 
 export function recordEvent(db, type, aggregateId, payload, occurredAt = ISO_NOW()) {
-  db.prepare(`
+  if (db.dialect === 'postgres') {
+    return db.prepare('SELECT wss.record_outbox_event(?, ?, ?::jsonb)')
+      .get(type, aggregateId, JSON.stringify(payload))
+  }
+  return db.prepare(`
     INSERT INTO event_outbox (id, event_type, aggregate_id, payload, occurred_at)
     VALUES (?, ?, ?, ?, ?)
   `).run(randomUUID(), type, aggregateId, JSON.stringify(payload), occurredAt)
+}
+
+function safeInteger(value) {
+  const number = Number(value)
+  if (!Number.isSafeInteger(number)) throw new HttpError(500, 'The commerce value exceeds the supported range.')
+  return number
 }
 
 export function allocateCommission(subtotalCents, commissionBps = 800) {
@@ -141,14 +153,20 @@ function requiredText(value, label, limit) {
   return normalized
 }
 
-function normalizeCheckout(body) {
+function normalizeCheckout(body, postgres) {
   if (!Array.isArray(body?.items) || body.items.length < 1 || body.items.length > 50) {
     throw new HttpError(400, 'Choose between 1 and 50 products.', 'INVALID_CART')
   }
   const lines = new Map()
   for (const item of body.items) {
-    const productId = requiredText(item?.productId, 'Product ID', 128)
-    const poolId = item.poolId == null ? null : requiredText(item.poolId, 'Pool ID', 128)
+    let productId = requiredText(item?.productId, 'Product ID', 128)
+    let poolId = item.poolId == null ? null : requiredText(item.poolId, 'Pool ID', 128)
+    if (postgres) {
+      if (!UUID.test(productId)) throw new HttpError(404, 'A product in your cart is unavailable.', 'PRODUCT_NOT_FOUND')
+      if (poolId !== null && !UUID.test(poolId)) throw new HttpError(404, 'Community pool not found.', 'POOL_NOT_FOUND')
+      productId = productId.toLowerCase()
+      poolId = poolId?.toLowerCase() ?? null
+    }
     const quantity = item.quantity
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000) {
       throw new HttpError(400, 'Each quantity must be between 1 and 10000.', 'INVALID_CART')
@@ -182,40 +200,43 @@ function normalizeCheckout(body) {
   return { items, shipping, referralCode, idempotencyKey, requestHash }
 }
 
-export function createCommerce(db, { commissionBps = 800 } = {}) {
+export function createCommerce(database, { commissionBps = 800 } = {}) {
+  const db = asDataStore(database)
+  const postgres = db.dialect === 'postgres'
+  const productSortTie = postgres ? 'p.created_at, p.id' : 'p.rowid'
+  const orderSortTie = postgres ? 'id DESC' : 'rowid DESC'
   allocateCommission(0, commissionBps)
 
-  function expirePools(now = ISO_NOW()) {
-    const expired = db.prepare(`
-      SELECT id FROM pools WHERE status = 'OPEN' AND julianday(ends_at) <= julianday(?)
-    `)
-    if (!expired.get(now)) return 0
-    return transaction(db, () => {
-      const overdue = expired.all(now)
+  async function expirePools(now = ISO_NOW()) {
+    const deadline = postgres ? 'ends_at <= ?' : 'julianday(ends_at) <= julianday(?)'
+    const expired = `SELECT id FROM pools WHERE status = 'OPEN' AND ${deadline}`
+    if (!(await db.prepare(`${expired} LIMIT 1`).get(now))) return 0
+    return db.transaction(async () => {
+      const overdue = await db.prepare(expired).all(now)
       for (const { id } of overdue) {
-        const orders = db.prepare("SELECT id FROM orders WHERE pool_id = ? AND status = 'PENDING'").all(id)
+        const orders = await db.prepare("SELECT id FROM orders WHERE pool_id = ? AND status = 'PENDING'").all(id)
         let restoredQuantity = 0
         for (const order of orders) {
-          const items = db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(order.id)
+          const items = await db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(order.id)
           for (const item of items) {
-            db.prepare('UPDATE products SET quantity_available = quantity_available + ? WHERE id = ?')
+            await db.prepare('UPDATE products SET quantity_available = quantity_available + ? WHERE id = ?')
               .run(item.quantity, item.product_id)
             restoredQuantity += item.quantity
           }
-          db.prepare("UPDATE orders SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(now, order.id)
-          recordEvent(db, 'order.cancelled', order.id, { orderId: order.id, reason: 'POOL_EXPIRED' }, now)
+          await db.prepare("UPDATE orders SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(now, order.id)
+          await recordEvent(db, 'order.cancelled', order.id, { orderId: order.id, reason: 'POOL_EXPIRED' }, now)
         }
-        db.prepare("UPDATE pools SET status = 'EXPIRED', committed_quantity = committed_quantity - ? WHERE id = ?")
+        await db.prepare("UPDATE pools SET status = 'EXPIRED', committed_quantity = committed_quantity - ? WHERE id = ?")
           .run(restoredQuantity, id)
-        recordEvent(db, 'pool.expired', id, { poolId: id, cancelledOrders: orders.length }, now)
+        await recordEvent(db, 'pool.expired', id, { poolId: id, cancelledOrders: orders.length }, now)
       }
       return overdue.length
     })
   }
 
-  function hydrateOrder(row) {
-    const items = db.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY product_title').all(row.id)
-    const shipment = db.prepare('SELECT * FROM shipments WHERE order_id = ?').get(row.id)
+  async function hydrateOrder(row) {
+    const items = await db.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY product_title').all(row.id)
+    const shipment = await db.prepare('SELECT * FROM shipments WHERE order_id = ?').get(row.id)
     return {
       id: row.id,
       status: row.status,
@@ -242,19 +263,20 @@ export function createCommerce(db, { commissionBps = 800 } = {}) {
     }
   }
 
-  function order(userId, id) {
-    expirePools()
-    const row = db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(id, userId)
+  async function order(userId, id) {
+    await expirePools()
+    const row = postgres && !UUID.test(id)
+      ? null : await db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(id, userId)
     if (!row) throw new HttpError(404, 'Order not found.', 'ORDER_NOT_FOUND')
     return hydrateOrder(row)
   }
 
-  function checkout(userId, body) {
-    const request = normalizeCheckout(body)
+  async function checkout(userId, body) {
+    const request = normalizeCheckout(body, postgres)
     const now = ISO_NOW()
-    expirePools(now)
-    return transaction(db, () => {
-      const existing = db.prepare('SELECT * FROM orders WHERE user_id = ? AND idempotency_key = ?')
+    await expirePools(now)
+    return db.transaction(async () => {
+      const existing = await db.prepare('SELECT * FROM orders WHERE user_id = ? AND idempotency_key = ?')
         .get(userId, request.idempotencyKey)
       if (existing) {
         if (existing.request_hash !== request.requestHash) {
@@ -264,32 +286,33 @@ export function createCommerce(db, { commissionBps = 800 } = {}) {
       }
 
       if (request.referralCode) {
-        const referrer = db.prepare('SELECT referrer_id AS id FROM affiliate_codes WHERE code = ?').get(request.referralCode)
+        const referrer = await db.prepare('SELECT referrer_id AS id FROM affiliate_codes WHERE code = ?').get(request.referralCode)
         if (!referrer || referrer.id === userId) {
           throw new HttpError(422, 'Enter a referral code from another account.', 'INVALID_REFERRAL')
         }
       }
 
       const poolId = request.items[0].poolId
-      const pool = poolId ? db.prepare('SELECT * FROM pools WHERE id = ?').get(poolId) : null
+      const pool = poolId ? await db.prepare('SELECT * FROM pools WHERE id = ?').get(poolId) : null
       if (poolId && (!pool || pool.product_id !== request.items[0].productId)) {
         throw new HttpError(404, 'Community pool not found.', 'POOL_NOT_FOUND')
       }
-      if (pool && (pool.status !== 'OPEN' || Date.parse(pool.ends_at) <= Date.now())) {
+      if (pool && (pool.status !== 'OPEN' || new Date(pool.ends_at).valueOf() <= Date.now())) {
         throw new HttpError(409, 'This community pool has closed.', 'POOL_CLOSED')
       }
       if (pool && request.items[0].quantity > pool.target_quantity - pool.committed_quantity) {
         throw new HttpError(409, 'Choose fewer units to match the remaining pool target.', 'POOL_CAPACITY')
       }
-      const getProduct = db.prepare(`${PRODUCT_SELECT} WHERE p.id = ? AND p.active = 1 AND m.verified = 1`)
+      const getProduct = db.prepare(`${PRODUCT_SELECT} WHERE p.id = ? AND ${PUBLIC_PRODUCTS}`)
       const reserve = db.prepare(`
         UPDATE products SET quantity_available = quantity_available - ?
         WHERE id = ? AND quantity_available >= ?
       `)
-      const lines = request.items.map(item => {
-        const product = getProduct.get(item.productId)
+      const lines = []
+      for (const item of request.items) {
+        const product = await getProduct.get(item.productId)
         if (!product) throw new HttpError(404, 'A product in your cart is unavailable.', 'PRODUCT_NOT_FOUND')
-        const reserved = reserve.run(item.quantity, product.id, item.quantity)
+        const reserved = await reserve.run(item.quantity, product.id, item.quantity)
         if (reserved.changes !== 1) {
           throw new HttpError(409, `Only ${product.quantity_available} units of ${product.title} are available.`, 'OUT_OF_STOCK')
         }
@@ -302,14 +325,14 @@ export function createCommerce(db, { commissionBps = 800 } = {}) {
           priceTier = 'WHOLESALE'
           unitPriceCents = product.wholesale_price_cents
         }
-        recordEvent(db, 'inventory.reserved', product.id, { productId: product.id, quantity: item.quantity }, now)
-        return { product, quantity: item.quantity, unitPriceCents, priceTier }
-      })
+        await recordEvent(db, 'inventory.reserved', product.id, { productId: product.id, quantity: item.quantity }, now)
+        lines.push({ product, quantity: item.quantity, unitPriceCents, priceTier })
+      }
       const subtotalCents = lines.reduce((sum, line) => sum + line.unitPriceCents * line.quantity, 0)
       const allocation = allocateCommission(subtotalCents, commissionBps)
       const id = randomUUID()
       const status = pool ? 'PENDING' : 'PAID'
-      db.prepare(`
+      await db.prepare(`
         INSERT INTO orders (
           id, user_id, pool_id, status, subtotal_cents, commission_bps, commission_cents,
           platform_cents, cashback_cents, affiliate_cents, community_cents, shipping_name,
@@ -327,65 +350,72 @@ export function createCommerce(db, { commissionBps = 800 } = {}) {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
       for (const { product, quantity, unitPriceCents, priceTier } of lines) {
-        addLine.run(id, product.id, product.manufacturer_id, product.title, quantity,
+        await addLine.run(id, product.id, product.manufacturer_id, product.title, quantity,
           unitPriceCents, product.unit_cost_cents, priceTier)
       }
-      recordEvent(db, 'order.created', id, { orderId: id, status, poolId }, now)
+      await recordEvent(db, 'order.created', id, { orderId: id, status, poolId }, now)
       if (pool) {
         const current = pool.committed_quantity + lines[0].quantity
         const funded = current === pool.target_quantity
-        db.prepare('UPDATE pools SET committed_quantity = ?, status = ? WHERE id = ?')
+        await db.prepare('UPDATE pools SET committed_quantity = ?, status = ? WHERE id = ?')
           .run(current, funded ? 'FUNDED' : 'OPEN', poolId)
-        recordEvent(db, 'pool.joined', poolId, { poolId, quantity: lines[0].quantity, current }, now)
+        await recordEvent(db, 'pool.joined', poolId, { poolId, quantity: lines[0].quantity, current }, now)
         if (funded) {
-          const pending = db.prepare("SELECT id FROM orders WHERE pool_id = ? AND status = 'PENDING'").all(poolId)
-          db.prepare("UPDATE orders SET status = 'PAID', updated_at = ? WHERE pool_id = ? AND status = 'PENDING'")
+          const pending = await db.prepare("SELECT id FROM orders WHERE pool_id = ? AND status = 'PENDING'").all(poolId)
+          await db.prepare("UPDATE orders SET status = 'PAID', updated_at = ? WHERE pool_id = ? AND status = 'PENDING'")
             .run(now, poolId)
-          recordEvent(db, 'pool.funded', poolId, { poolId, current }, now)
+          await recordEvent(db, 'pool.funded', poolId, { poolId, current }, now)
           for (const { id: pendingId } of pending) {
-            recordEvent(db, 'order.paid', pendingId, { orderId: pendingId }, now)
+            await recordEvent(db, 'order.paid', pendingId, { orderId: pendingId }, now)
           }
         }
       } else {
-        recordEvent(db, 'order.paid', id, { orderId: id }, now)
+        await recordEvent(db, 'order.paid', id, { orderId: id }, now)
       }
-      return hydrateOrder(db.prepare('SELECT * FROM orders WHERE id = ?').get(id))
+      return hydrateOrder(await db.prepare('SELECT * FROM orders WHERE id = ?').get(id))
     })
   }
 
-  function catalog({ q, category, sort } = {}) {
-    expirePools()
-    const where = ['p.active = 1', 'm.verified = 1']
+  async function catalog({ q, category, sort } = {}) {
+    if ([q, category].some(value => typeof value === 'string' && value.includes('\0'))) {
+      throw new HttpError(400, 'Enter a valid catalog search.', 'INVALID_SEARCH')
+    }
+    await expirePools()
+    const where = [PUBLIC_PRODUCTS]
     const params = []
     if (typeof q === 'string' && q.trim()) {
-      const pattern = `%${q.trim().slice(0, 120).replace(/[\\%_]/g, '\\$&')}%`
-      where.push(`(p.title LIKE ? ESCAPE '\\' OR p.description LIKE ? ESCAPE '\\'
-        OR p.sku LIKE ? ESCAPE '\\' OR p.category LIKE ? ESCAPE '\\'
-        OR m.name LIKE ? ESCAPE '\\' OR m.country LIKE ? ESCAPE '\\')`)
+      const pattern = `%${q.trim().slice(0, 120).replace(/[!%_]/g, '!$&')}%`
+      where.push(`(lower(p.title) LIKE lower(?) ESCAPE '!' OR lower(p.description) LIKE lower(?) ESCAPE '!'
+        OR lower(p.sku) LIKE lower(?) ESCAPE '!' OR lower(p.category) LIKE lower(?) ESCAPE '!'
+        OR lower(m.name) LIKE lower(?) ESCAPE '!' OR lower(m.country) LIKE lower(?) ESCAPE '!')`)
       params.push(pattern, pattern, pattern, pattern, pattern, pattern)
     }
     if (typeof category === 'string' && category.trim() && category.trim().toLowerCase() !== 'all') {
-      where.push('p.category = ? COLLATE NOCASE')
+      where.push('lower(p.category) = lower(?)')
       params.push(category.trim())
     }
     const orderBy = Object.hasOwn(PRICES, sort) ? PRICES[sort] : PRICES.featured
-    return db.prepare(`${PRODUCT_SELECT} WHERE ${where.join(' AND ')} ORDER BY ${orderBy}`).all(...params).map(toProduct)
+    const rows = await db.prepare(`${PRODUCT_SELECT} WHERE ${where.join(' AND ')}
+      ORDER BY ${orderBy}, ${productSortTie}`).all(...params)
+    return rows.map(toProduct)
   }
 
-  function product(id) {
-    expirePools()
-    const row = db.prepare(`${PRODUCT_SELECT} WHERE p.id = ? AND p.active = 1 AND m.verified = 1`).get(id)
+  async function product(id) {
+    await expirePools()
+    const row = postgres && !UUID.test(id)
+      ? null : await db.prepare(`${PRODUCT_SELECT} WHERE p.id = ? AND ${PUBLIC_PRODUCTS}`).get(id)
     if (!row) throw new HttpError(404, 'Product not found.', 'PRODUCT_NOT_FOUND')
     return toProduct(row)
   }
 
-  function pools() {
-    expirePools()
-    return db.prepare(`${POOL_SELECT} ORDER BY CASE po.status WHEN 'OPEN' THEN 1 WHEN 'FUNDED' THEN 2 ELSE 3 END, po.ends_at`)
-      .all().map(toPool)
+  async function pools() {
+    await expirePools()
+    const rows = await db.prepare(`${POOL_SELECT}
+      ORDER BY CASE po.status WHEN 'OPEN' THEN 1 WHEN 'FUNDED' THEN 2 ELSE 3 END, po.ends_at`).all()
+    return rows.map(toPool)
   }
 
-  function createPool(actor, body) {
+  async function createPool(actor, body) {
     const productId = requiredText(body.productId, 'Product ID', 128)
     const title = requiredText(body.title, 'Pool title', 120)
     const description = requiredText(body.description, 'Pool description', 600)
@@ -398,51 +428,59 @@ export function createCommerce(db, { commissionBps = 800 } = {}) {
     if (!Number.isFinite(endsAt.valueOf()) || endsAt.valueOf() <= now || endsAt.valueOf() > now + 90 * 86400000) {
       throw new HttpError(422, 'Choose a close date within the next 90 days.')
     }
-    expirePools()
-    return transaction(db, () => {
-      const product = db.prepare(`${PRODUCT_SELECT} WHERE p.id = ? AND p.active = 1 AND m.verified = 1 AND m.id = ?`)
+    if (actor.role !== 'MANUFACTURER' || (postgres && !UUID.test(productId))) {
+      throw new HttpError(404, 'Product not found.')
+    }
+    await expirePools()
+    return db.transaction(async () => {
+      const product = await db.prepare(`${PRODUCT_SELECT} WHERE p.id = ? AND ${PUBLIC_PRODUCTS} AND m.id = ?`)
         .get(productId, actor.manufacturerId)
-      if (!product || actor.role !== 'MANUFACTURER') throw new HttpError(404, 'Product not found.')
+      if (!product) throw new HttpError(404, 'Product not found.')
       if (product.quantity_available < target) throw new HttpError(409, 'The pool target exceeds available stock.')
       if (product.group_price_cents >= product.retail_price_cents) throw new HttpError(422, 'Set a group price below the retail price first.')
-      if (db.prepare("SELECT 1 FROM pools WHERE product_id = ? AND status = 'OPEN'").get(productId)) {
+      if (await db.prepare("SELECT 1 FROM pools WHERE product_id = ? AND status = 'OPEN'").get(productId)) {
         throw new HttpError(409, 'An open pool already exists for this product.')
       }
       const id = randomUUID()
-      db.prepare('INSERT INTO pools(id,product_id,title,description,target_quantity,ends_at) VALUES (?,?,?,?,?,?)')
+      await db.prepare('INSERT INTO pools(id,product_id,title,description,target_quantity,ends_at) VALUES (?,?,?,?,?,?)')
         .run(id, productId, title, description, target, endsAt.toISOString())
-      recordEvent(db, 'pool.created', id, { poolId: id, productId, target })
-      return toPool(db.prepare(`${POOL_SELECT} AND po.id = ?`).get(id))
+      await recordEvent(db, 'pool.created', id, { poolId: id, productId: product.id, target })
+      return toPool(await db.prepare(`${POOL_SELECT} AND po.id = ?`).get(id))
     })
   }
 
-  function orders(userId) {
-    expirePools()
-    return db.prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC, rowid DESC')
-      .all(userId).map(hydrateOrder)
+  async function orders(userId) {
+    await expirePools()
+    const rows = await db.prepare(`SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC, ${orderSortTie}`)
+      .all(userId)
+    return Promise.all(rows.map(hydrateOrder))
   }
 
-  function wallet(userId) {
-    expirePools()
-    const entries = db.prepare(`
-      SELECT id AS orderId, cashback_cents AS amountCents, status, created_at AS createdAt
-      FROM orders WHERE user_id = ? AND cashback_cents > 0 ORDER BY created_at DESC, rowid DESC
-    `).all(userId).map(row => ({
+  async function wallet(userId) {
+    await expirePools()
+    const rows = await db.prepare(`
+      SELECT id AS "orderId", cashback_cents AS "amountCents", status, created_at AS "createdAt"
+      FROM orders WHERE user_id = ? AND cashback_cents > 0 ORDER BY created_at DESC, ${orderSortTie}
+    `).all(userId)
+    const entries = rows.map(row => ({
       ...row,
       status: row.status === 'PENDING' ? 'PENDING' : row.status === 'CANCELLED' ? 'VOID' : 'AVAILABLE',
     }))
     return {
       currency: 'USD',
-      availableCents: entries.filter(row => row.status === 'AVAILABLE').reduce((sum, row) => sum + row.amountCents, 0),
-      pendingCents: entries.filter(row => row.status === 'PENDING').reduce((sum, row) => sum + row.amountCents, 0),
+      availableCents: safeInteger(entries.filter(row => row.status === 'AVAILABLE')
+        .reduce((sum, row) => sum + BigInt(row.amountCents), 0n)),
+      pendingCents: safeInteger(entries.filter(row => row.status === 'PENDING')
+        .reduce((sum, row) => sum + BigInt(row.amountCents), 0n)),
       entries,
     }
   }
 
-  function categories() {
-    return db.prepare(`SELECT DISTINCT p.category FROM products p
-      JOIN manufacturers m ON m.id = p.manufacturer_id WHERE p.active = 1 AND m.verified = 1
-      ORDER BY p.category`).all().map(row => row.category)
+  async function categories() {
+    const rows = await db.prepare(`SELECT DISTINCT p.category FROM products p
+      JOIN manufacturers m ON m.id = p.manufacturer_id WHERE ${PUBLIC_PRODUCTS}
+      ORDER BY p.category`).all()
+    return rows.map(row => row.category)
   }
 
   return { catalog, categories, product, pools, createPool, checkout, orders, order, wallet, expirePools }

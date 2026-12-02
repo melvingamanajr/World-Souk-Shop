@@ -13,18 +13,20 @@ COPY db/ ./db/
 COPY public/ ./public/
 COPY scripts/backup.mjs scripts/bootstrap-admin.mjs scripts/enroll-operator-mfa.mjs scripts/terminal-secret.mjs ./scripts/
 
-FROM base AS outbox
-COPY infra/kafka/package.json infra/kafka/package-lock.json ./infra/kafka/
+FROM base AS postgres
 COPY infra/postgres/package.json infra/postgres/package-lock.json ./infra/postgres/
-RUN npm ci --prefix infra/kafka --omit=dev --ignore-scripts \
-    && npm ci --prefix infra/postgres --omit=dev --ignore-scripts
-COPY infra/kafka/transport.mjs ./infra/kafka/
+RUN npm ci --prefix infra/postgres --omit=dev --ignore-scripts
 COPY infra/postgres/connection.mjs infra/postgres/transaction.mjs infra/postgres/outbox-store.mjs ./infra/postgres/
+
+FROM postgres AS outbox
+COPY infra/kafka/package.json infra/kafka/package-lock.json ./infra/kafka/
+RUN npm ci --prefix infra/kafka --omit=dev --ignore-scripts
+COPY infra/kafka/transport.mjs ./infra/kafka/
 USER node
 VOLUME ["/data"]
 CMD ["node", "src/outbox-worker.mjs"]
 
-FROM base AS app
+FROM postgres AS app
 USER node
 VOLUME ["/data"]
 EXPOSE 3000

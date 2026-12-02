@@ -65,12 +65,12 @@ test('legacy hashes migrate at sign-in and password changes invalidate other dev
   await assert.rejects(identity.changePassword(request(second.cookie), second.user, { newPassword: nextPassword, currentPassword: 'wrong' }),
     { code: 'INVALID_CREDENTIALS' });
   const changed = await identity.changePassword(request(second.cookie), second.user, { newPassword: nextPassword, currentPassword: basePassword });
-  assert.equal(identity.user(request(first.cookie)), null);
-  assert.equal(identity.user(request(second.cookie)), null);
-  assert.equal(identity.user(request(changed.cookie)).id, second.user.id);
+  assert.equal(await identity.user(request(first.cookie)), null);
+  assert.equal(await identity.user(request(second.cookie)), null);
+  assert.equal((await identity.user(request(changed.cookie))).id, second.user.id);
   await assert.rejects(identity.login(request(), { email, password: basePassword }), { code: 'INVALID_CREDENTIALS' });
   const newDevice = await identity.login(request(), { email, password: nextPassword });
-  assert.match(identity.logoutAll(newDevice.user), /Max-Age=0/);
-  assert.equal(identity.user(request(changed.cookie)), null);
-  assert.equal(identity.user(request(newDevice.cookie)), null);
+  assert.match(await identity.logoutAll(newDevice.user), /Max-Age=0/);
+  assert.equal(await identity.user(request(changed.cookie)), null);
+  assert.equal(await identity.user(request(newDevice.cookie)), null);
 });

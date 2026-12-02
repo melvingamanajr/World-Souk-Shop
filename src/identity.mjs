@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import { asDataStore } from './data-store.mjs';
 import { HttpError } from './http-error.mjs';
-import { transaction } from './database.mjs';
 import { createOperatorMfa } from './operator-mfa.mjs';
 
 const derive = promisify(scrypt);
@@ -68,33 +68,37 @@ async function passwordMatches(password, storedHash) {
 }
 
 function audit(db, userId, action) {
-  db.prepare('INSERT INTO auth_audit(id,user_id,action) VALUES (?,?,?)').run(randomUUID(), userId, action);
+  return db.prepare('INSERT INTO auth_audit(id,user_id,action) VALUES (?,?,?)').run(randomUUID(), userId, action);
 }
 
-export async function bootstrapAdministrator(db, body) {
+export async function bootstrapAdministrator(database, body) {
+  const db = asDataStore(database);
   const email = emailAddress(body.email);
   const name = label(body.name, 2, 100, 'Enter an operator name using 2 to 100 characters.');
   const hash = await hashPassword(passwordInput(body.password));
-  return transaction(db, () => {
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'demo_seed'").get()) {
+  return db.transaction(async () => {
+    if (db.dialect === 'sqlite' && await db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'demo_seed'").get()) {
       throw new HttpError(409, 'Choose the non-demo database.', 'DEMO_DATABASE');
     }
-    if (db.prepare("SELECT 1 FROM users WHERE role = 'ADMIN'").get()) {
+    if (await db.prepare("SELECT 1 FROM users WHERE role = 'ADMIN'").get()) {
       throw new HttpError(409, 'The initial administrator already exists.', 'ADMIN_EXISTS');
     }
     const id = randomUUID();
-    const inserted = db.prepare(`INSERT INTO users(id,email,name,password_hash,role) VALUES (?,?,?,?,'ADMIN')
-      ON CONFLICT(email) DO NOTHING`).run(id, email, name, hash);
+    const inserted = await db.prepare(`INSERT INTO users(id,email,name,password_hash,role) VALUES (?,?,?,?,'ADMIN')
+      ON CONFLICT DO NOTHING`).run(id, email, name, hash);
     if (!inserted.changes) throw new HttpError(409, 'Choose an email address without an existing account.', 'EMAIL_IN_USE');
-    audit(db, id, 'ADMIN_BOOTSTRAPPED');
+    await audit(db, id, 'ADMIN_BOOTSTRAPPED');
     return { id, role: 'ADMIN' };
   });
 }
 
-export function createIdentity(db, { secureCookies, demo, clock = Date.now, operatorMfaKey, requireAdminMfa = false }) {
+export function createIdentity(database, { secureCookies, demo, clock = Date.now, operatorMfaKey, requireAdminMfa = false }) {
+  const db = asDataStore(database);
+  const postgres = db.dialect === 'postgres';
+  const sessionTime = milliseconds => postgres ? new Date(milliseconds) : milliseconds;
   const operatorMfa = createOperatorMfa(db, { key: operatorMfaKey, clock });
   const userById = db.prepare('SELECT * FROM users WHERE id = ?');
-  const userByEmail = db.prepare('SELECT * FROM users WHERE email = ?');
+  const userByEmail = db.prepare(`SELECT * FROM users WHERE ${postgres ? 'lower(email)' : 'email'} = ?`);
   const findSession = db.prepare(`SELECT u.*,s.operator_mfa_verified FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ? AND s.expires_at > ?`);
   const deleteSession = db.prepare('DELETE FROM sessions WHERE token_hash = ?');
@@ -102,8 +106,8 @@ export function createIdentity(db, { secureCookies, demo, clock = Date.now, oper
   const clearLoginWindow = db.prepare('DELETE FROM auth_login_windows WHERE subject_hash = ?');
   const removeExpiredWindows = db.prepare('DELETE FROM auth_login_windows WHERE expires_at_ms <= ?');
   const reserveLoginAttempt = db.prepare(`INSERT INTO auth_login_windows(subject_hash,attempts,expires_at_ms)
-    VALUES (?,1,?) ON CONFLICT(subject_hash) DO UPDATE SET attempts = attempts + 1
-    WHERE attempts < ? RETURNING attempts`);
+    VALUES (?,1,?) ON CONFLICT(subject_hash) DO UPDATE SET attempts = auth_login_windows.attempts + 1
+    WHERE auth_login_windows.attempts < ? RETURNING attempts`);
   const getLoginWindow = db.prepare('SELECT expires_at_ms FROM auth_login_windows WHERE subject_hash = ?');
   const cookie = (value, seconds) => `${cookieName}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${secureCookies ? '; Secure' : ''}`;
   function sessionToken(req) {
@@ -111,25 +115,26 @@ export function createIdentity(db, { secureCookies, demo, clock = Date.now, oper
     return match?.[1];
   }
 
-  function newSession(req, id, operatorMfaVerified = false) {
+  async function newSession(req, id, operatorMfaVerified = false) {
     const token = randomBytes(32).toString('hex');
     const now = clock();
     const previous = sessionToken(req);
-    if (previous) deleteSession.run(hashToken(previous));
-    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
-    db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, operator_mfa_verified) VALUES (?, ?, ?, ?)')
-      .run(hashToken(token), id, now + 1000 * tokenLifetime, Number(operatorMfaVerified));
-    return { user: publicUser(userById.get(id)), cookie: cookie(token, tokenLifetime) };
+    if (previous) await deleteSession.run(hashToken(previous));
+    await db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(sessionTime(now));
+    await db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, operator_mfa_verified) VALUES (?, ?, ?, ?)')
+      .run(hashToken(token), id, sessionTime(now + 1000 * tokenLifetime), postgres ? operatorMfaVerified : Number(operatorMfaVerified));
+    return { user: publicUser(await userById.get(id)), cookie: cookie(token, tokenLifetime) };
   }
 
   function claimAttempt(email) {
     const key = hashToken(email);
-    return transaction(db, () => {
+    return db.transaction(async () => {
       const now = clock();
-      removeExpiredWindows.run(now);
-      if (!reserveLoginAttempt.get(key, now + loginWindowMs, loginAttempts)) {
+      await removeExpiredWindows.run(now);
+      if (!await reserveLoginAttempt.get(key, now + loginWindowMs, loginAttempts)) {
         const error = new HttpError(429, 'Too many sign-in attempts. Try again shortly.', 'LOGIN_THROTTLED');
-        error.retryAfter = Math.max(1, Math.ceil((getLoginWindow.get(key).expires_at_ms - now) / 1000));
+        const window = await getLoginWindow.get(key);
+        error.retryAfter = Math.max(1, Math.ceil((Number(window.expires_at_ms) - now) / 1000));
         throw error;
       }
       return key;
@@ -138,19 +143,19 @@ export function createIdentity(db, { secureCookies, demo, clock = Date.now, oper
 
   function invalidCredentials() { return new HttpError(401, 'Email or password is incorrect.', 'INVALID_CREDENTIALS'); }
 
-  function validSession(row) {
+  async function validSession(row) {
     if (!row) return false;
     if (isDemoAccount(row.id)) return demo;
     if (row.role !== 'ADMIN') return true;
-    const enrolled = operatorMfa.isEnrolled(row.id);
+    const enrolled = await operatorMfa.isEnrolled(row.id);
     return enrolled ? Boolean(operatorMfaKey && row.operator_mfa_verified) : !requireAdminMfa;
   }
 
   return {
-    user(req) {
+    async user(req) {
       const token = sessionToken(req);
-      const row = token ? findSession.get(hashToken(token), clock()) : undefined;
-      return validSession(row) ? publicUser(row) : null;
+      const row = token ? await findSession.get(hashToken(token), sessionTime(clock())) : undefined;
+      return await validSession(row) ? publicUser(row) : null;
     },
     async register(req, body) {
       const email = emailAddress(body.email);
@@ -159,32 +164,32 @@ export function createIdentity(db, { secureCookies, demo, clock = Date.now, oper
       if (body.acceptPrivacy !== true) throw new HttpError(422, 'Review the privacy notice before creating your account.');
       const id = randomUUID();
       const hash = await hashPassword(password);
-      return transaction(db, () => {
-        const inserted = db.prepare(`INSERT INTO users(id,email,name,password_hash) VALUES (?,?,?,?)
-          ON CONFLICT(email) DO NOTHING`).run(id, email, name, hash);
+      return db.transaction(async () => {
+        const inserted = await db.prepare(`INSERT INTO users(id,email,name,password_hash) VALUES (?,?,?,?)
+          ON CONFLICT DO NOTHING`).run(id, email, name, hash);
         if (!inserted.changes) throw new HttpError(409, 'An account already uses this email address.');
-        audit(db, id, 'REGISTERED');
+        await audit(db, id, 'REGISTERED');
         return newSession(req, id);
       });
     },
     async login(req, body) {
       const email = emailAddress(body.email);
       if (typeof body.password !== 'string' || body.password.length > maxPasswordLength) throw invalidCredentials();
-      const key = claimAttempt(email);
-      const row = userByEmail.get(email);
+      const key = await claimAttempt(email);
+      const row = await userByEmail.get(email);
       const account = row && !isDemoAccount(row.id) ? row : null;
       const checked = await passwordMatches(body.password, account?.password_hash);
       if (!checked.valid || !account) {
-        if (account) audit(db, account.id, 'SIGN_IN_FAILED');
+        if (account) await audit(db, account.id, 'SIGN_IN_FAILED');
         throw invalidCredentials();
       }
       const upgradedHash = checked.legacy ? await hashPassword(body.password) : null;
-      const outcome = transaction(db, () => {
-        const current = userById.get(account.id);
+      const outcome = await db.transaction(async () => {
+        const current = await userById.get(account.id);
         if (current?.password_hash !== account.password_hash) throw invalidCredentials();
         let operatorMfaVerified = false;
         if (current.role === 'ADMIN') {
-          const enrolled = operatorMfa.isEnrolled(current.id);
+          const enrolled = await operatorMfa.isEnrolled(current.id);
           if (!enrolled && requireAdminMfa) {
             throw new HttpError(403, 'This operator must enroll an authenticator before signing in.', 'MFA_ENROLLMENT_REQUIRED');
           }
@@ -193,36 +198,36 @@ export function createIdentity(db, { secureCookies, demo, clock = Date.now, oper
             if (body.otp === undefined || body.otp === '') {
               throw new HttpError(401, 'Enter an authenticator code or a recovery code.', 'MFA_REQUIRED');
             }
-            operatorMfaVerified = Boolean(operatorMfa.consume(current.id, body.otp));
+            operatorMfaVerified = Boolean(await operatorMfa.consume(current.id, body.otp));
             if (!operatorMfaVerified) {
-              audit(db, current.id, 'SIGN_IN_FAILED');
+              await audit(db, current.id, 'SIGN_IN_FAILED');
               return null;
             }
           }
         }
-        if (upgradedHash) db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(upgradedHash, account.id);
-        clearLoginWindow.run(key);
-        audit(db, account.id, 'SIGNED_IN');
+        if (upgradedHash) await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(upgradedHash, account.id);
+        await clearLoginWindow.run(key);
+        await audit(db, account.id, 'SIGNED_IN');
         return newSession(req, account.id, operatorMfaVerified);
       });
       if (!outcome) throw new HttpError(401, 'The authenticator or recovery code is invalid or has already been used.', 'INVALID_MFA_CODE');
       return outcome;
     },
-    demoLogin(req, role) {
-      if (!demo) throw new HttpError(404, 'Demo access is disabled.');
+    async demoLogin(req, role) {
+      if (!demo || postgres) throw new HttpError(404, 'Demo access is disabled.');
       const id = demoAccounts.get(role);
       if (!id) throw new HttpError(422, 'Choose a demo role.');
-      return transaction(db, () => newSession(req, id));
+      return db.transaction(() => newSession(req, id));
     },
-    logout(req) {
+    async logout(req) {
       const token = sessionToken(req);
-      if (token) deleteSession.run(hashToken(token));
+      if (token) await deleteSession.run(hashToken(token));
       return cookie('', 0);
     },
     logoutAll(user) {
-      return transaction(db, () => {
-        deleteUserSessions.run(user.id);
-        audit(db, user.id, 'SESSIONS_REVOKED');
+      return db.transaction(async () => {
+        await deleteUserSessions.run(user.id);
+        await audit(db, user.id, 'SESSIONS_REVOKED');
         return cookie('', 0);
       });
     },
@@ -231,37 +236,37 @@ export function createIdentity(db, { secureCookies, demo, clock = Date.now, oper
       const next = passwordInput(body.newPassword);
       if (typeof body.currentPassword !== 'string' || body.currentPassword.length > maxPasswordLength) throw invalidCredentials();
       if (next === body.currentPassword) throw new HttpError(422, 'Choose a different password.');
-      const row = userById.get(user.id);
+      const row = await userById.get(user.id);
       if (!row) throw invalidCredentials();
-      const key = claimAttempt(row.email);
+      const key = await claimAttempt(row.email);
       const verified = await passwordMatches(body.currentPassword, row.password_hash);
       if (!verified.valid) {
-        audit(db, user.id, 'SIGN_IN_FAILED');
+        await audit(db, user.id, 'SIGN_IN_FAILED');
         throw invalidCredentials();
       }
       const hash = await hashPassword(next);
-      return transaction(db, () => {
+      return db.transaction(async () => {
         const token = sessionToken(req);
-        const live = token ? findSession.get(hashToken(token), clock()) : null;
-        if (live?.id !== user.id || live.password_hash !== row.password_hash || !validSession(live)) throw invalidCredentials();
-        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, user.id);
-        deleteUserSessions.run(user.id);
-        clearLoginWindow.run(key);
-        audit(db, user.id, 'PASSWORD_CHANGED');
+        const live = token ? await findSession.get(hashToken(token), sessionTime(clock())) : null;
+        if (live?.id !== user.id || live.password_hash !== row.password_hash || !await validSession(live)) throw invalidCredentials();
+        await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, user.id);
+        await deleteUserSessions.run(user.id);
+        await clearLoginWindow.run(key);
+        await audit(db, user.id, 'PASSWORD_CHANGED');
         return newSession(req, user.id, Boolean(live.operator_mfa_verified));
       });
     },
-    createPrivacyRequest(user, body) {
+    async createPrivacyRequest(user, body) {
       if (!['ERASURE', 'CORRECTION'].includes(body.kind)) throw new HttpError(422, 'Choose a request type.');
       const detail = label(body.detail, 0, 1000, 'Use at most 1,000 characters.');
       const id = randomUUID();
-      const row = db.prepare(`INSERT INTO privacy_requests(id,user_id,kind,detail) VALUES (?,?,?,?)
+      const row = await db.prepare(`INSERT INTO privacy_requests(id,user_id,kind,detail) VALUES (?,?,?,?)
         ON CONFLICT DO NOTHING RETURNING id,kind,status`).get(id, user.id, body.kind, detail);
       if (!row) throw new HttpError(409, 'A request of this type is already open.');
       return row;
     },
     privacyRequests(user) {
-      return db.prepare(`SELECT id,kind,detail,status,created_at AS createdAt FROM privacy_requests
+      return db.prepare(`SELECT id,kind,detail,status,created_at AS "createdAt" FROM privacy_requests
         WHERE user_id = ? ORDER BY created_at DESC`).all(user.id);
     }
   };

@@ -78,6 +78,7 @@ jobs:
           docker compose -f infra/kafka/compose.yml run --rm topic-init
           npm run test:broker --prefix infra/kafka
           npm run test:integration --prefix infra/postgres
+          npm run test:api --prefix infra/postgres
       - name: Stop integration broker
         if: always()
         run: docker compose -f infra/kafka/compose.yml down --volumes
@@ -119,3 +120,7 @@ jobs:
           "$helm" lint infra/eks/pilot --strict --values infra/eks/values.example.yaml
           "$helm" template world-souk infra/eks/pilot --namespace wss --kube-version 1.36.0 --values infra/eks/values.example.yaml > "$RUNNER_TEMP/pilot.yaml"
           "$helm" template world-souk infra/eks/pilot --namespace wss --kube-version 1.36.0 --values infra/eks/values.example.yaml --set relay.enabled=true > "$RUNNER_TEMP/pilot-relay.yaml"
+          "$helm" template world-souk infra/eks/pilot --namespace wss --kube-version 1.36.0 --values infra/eks/values.example.yaml \
+            --set database.backend=postgres --set database.apiSecret=wss-api-postgres --set api.replicas=2 \
+            --set storage.existingClaim= --set relay.enabled=true --set relay.databaseSecret=wss-relay-postgres \
+            --set database.caConfigMap=wss-postgres-ca > "$RUNNER_TEMP/pilot-postgres.yaml"

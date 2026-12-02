@@ -1,6 +1,6 @@
 # Production data and deployment foundation
 
-The marketplace API runs on SQLite. The outbox relay can independently publish from SQLite or PostgreSQL. The [AWS Terraform stack](terraform/README.md) and [Helm pilot](eks/README.md) define the private infrastructure and single-instance deployment. [Project status](../STATUS.md)
+The marketplace API and Kafka relay support SQLite for the demo and PostgreSQL for independent workloads. The [AWS Terraform stack](terraform/README.md) and [Helm pilot](eks/README.md) define private infrastructure and deployments for both modes. [Project status](../STATUS.md)
 
 ## PostgreSQL
 
@@ -13,9 +13,21 @@ npm run migrate --prefix infra/postgres
 
 An existing schema provisioned by older manual instructions requires a migration-history reconciliation before using the runner. Review the deployed schema and migration checksums on a restored copy, then record the verified history before permitting further migrations. Give publishing, writing, reporting, and migration roles separate credentials. Store release data and backups in the selected environment.
 
-The schema uses native UUIDs, timestamp-aware columns, integer cents, currency codes, and relational constraints. A SQLite import requires consistent ID mapping for every foreign key and event payload that uses a demo slug. Convert epoch-based session expiry and textual dates before validation. Demo identities and sessions belong in the local environment. The SQL adapter must translate SQLite placeholders, Boolean predicates, row ordering, and insert syntax before it can use this schema.
+The schema uses native UUIDs, timestamp-aware columns, integer cents, currency codes, and relational constraints. A SQLite import requires consistent ID mapping for every foreign key and event payload that uses a local slug. Convert epoch-based session expiry and textual dates before validation. Select the appropriate database with the runtime connection settings. Importing existing records is a separate deployment operation.
 
-The checkout transaction should claim the idempotency key, lock the relevant pool row, and reserve inventory in product ID order with a guarded `UPDATE ... WHERE quantity_available >= requested_quantity`. Confirm that each update affected a row. Write immutable line prices and costs, commission allocations, and outbox events in the same transaction. Use the same lock order for expiry and restocking. Apply retry limits to serialization failures and deadlocks and preserve the original checkout key across retries. Redis can cache public catalog reads. PostgreSQL owns the inventory invariant. [PostgreSQL explicit locking](https://www.postgresql.org/docs/16/explicit-locking.html)
+### PostgreSQL API
+
+After migration, provision a dedicated runtime login. From an authenticated migration-role session, apply the grants to that login. Replace `wss_api` with the role name. The marketplace login can append outbox events and cannot acknowledge delivery.
+
+```sh
+psql -v ON_ERROR_STOP=1 -v api_role=wss_api --file infra/postgres/api-grants.sql
+```
+
+Supply that login's `WSS_POSTGRES_URL` to `npm start`, `admin:bootstrap`, and `admin:mfa`. Use a separate login in the relay's `WSS_POSTGRES_URL`. Each process connects to the same migrated database. Runtime readiness checks for the marketplace schema, and migration privileges belong to the release job. PostgreSQL TLS settings are shared by the API and relay. [Connection settings](#postgresql-outbox)
+
+Phase 1 serializes short write transactions across API replicas with a PostgreSQL advisory transaction lock. Checkout verifies guarded stock updates, keeps order and commission writes atomic, and records events in that transaction. The database preserves idempotency when a duplicate request arrives at another replica. Load-test before increasing write volume and measure lock wait time when planning more granular locking. [PostgreSQL explicit locking](https://www.postgresql.org/docs/16/explicit-locking.html)
+
+Run `npm run test:api --prefix infra/postgres` with `WSS_POSTGRES_TEST_URL` set to a fresh disposable database. The test applies migrations, creates an isolated restricted login, opens two API instances with separate pools, and exercises membership, MFA, checkout domain concurrency, shipment, and outbox permissions. The fixture owner needs permission to create roles.
 
 ## Reporting
 
@@ -56,7 +68,7 @@ npm run outbox
 
 ### PostgreSQL outbox
 
-Migration 005 adds the relay lease and `wss.record_outbox_event(kind, entity, data)`. A PostgreSQL writer calls the function in the same transaction as its business write. The function locks the aggregate before assigning a sequence, so concurrent transactions for the same aggregate publish in commit order. Transactions touching multiple aggregates should acquire their locks in consistent order. The existing marketplace writes its separate SQLite outbox. [PostgreSQL advisory locks](https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS)
+Migration 005 adds the relay lease and `wss.record_outbox_event(kind, entity, data)`. The PostgreSQL API calls the function in the same transaction as its business write. The function locks the aggregate before assigning a sequence, so concurrent transactions for the same aggregate publish in commit order. Writers outside the API should acquire aggregate locks in consistent order when touching multiple aggregates. [PostgreSQL advisory locks](https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS)
 
 Set `WSS_POSTGRES_URL` on the outbox worker to select PostgreSQL. Set `WSS_POSTGRES_CA_FILE` to the provider's CA bundle as needed. The driver verifies the server certificate by default and accepts plaintext only with `WSS_POSTGRES_TLS=local` and a literal loopback host. Use connection URLs without query parameters. [node-postgres TLS configuration](https://node-postgres.com/features/ssl)
 
@@ -66,7 +78,7 @@ Run `npm run test:integration --prefix infra/postgres` with `WSS_POSTGRES_TEST_U
 
 ## Deployment sequence
 
-1. Add and test the PostgreSQL adapter against a disposable database. Verify concurrent checkout, pool expiry, idempotency, and margin reconciliation. Load-test the catalog and reservation path before scaling it.
+1. Provision the target PostgreSQL database and rehearse startup, migrations, backup restoration, and any data import with its intended roles and TLS. Load-test the catalog and reservation path before scaling it.
 2. Review an account-specific plan for the private EKS and MSK Terraform stack. Provision the foundation and verify IAM topic creation and event delivery. Deploy the API and publisher with workload identities, managed secrets, TLS, scoped permissions, structured logs, and readiness and liveness probes.
 3. Introduce Redis caching and search projections when load warrants them. Use Airflow for replayable reporting jobs. Keep customer, financial, settlement, and inventory records in PostgreSQL.
 4. Integrate hosted payment and freight providers behind verified, replay-safe webhooks. Reconcile authorizations, captures, refunds, and disbursements before accepting real orders. Validate target-market trade, tax, privacy, and accessibility requirements before launch.

@@ -39,19 +39,19 @@ function fixture(t) {
   return { db, operations: createOperations(db), reviewer: user(db, 'reviewer', 'ADMIN') };
 }
 
-test('the three tiers persist relevant screening checks without recording a manual verification', t => {
+test('the three tiers persist relevant screening checks without recording a manual verification', async t => {
   const { db, operations, reviewer } = fixture(t);
   const customer = user(db, 'customer');
   const supplier = user(db, 'supplier');
   const carrier = user(db, 'carrier');
   for (const countryCode of ['ZZ', 'AA', 'UN']) {
-    assert.throws(() => operations.submitMembership(customer, { requestedRole: 'CONSUMER', countryCode }), status(422));
+    await assert.rejects(() => operations.submitMembership(customer, { requestedRole: 'CONSUMER', countryCode }), status(422));
   }
-  assert.throws(() => operations.submitMembership(supplier, { ...manufacturer, productionCapacity: 0 }), status(422));
-  assert.throws(() => operations.submitMembership(carrier, { ...freight, coldChain: 'false' }), status(422));
-  const consumerApplication = operations.submitMembership(customer, { requestedRole: 'CONSUMER', countryCode: 'PH' });
-  const factoryApplication = operations.submitMembership(supplier, manufacturer);
-  const carrierApplication = operations.submitMembership(carrier, freight);
+  await assert.rejects(() => operations.submitMembership(supplier, { ...manufacturer, productionCapacity: 0 }), status(422));
+  await assert.rejects(() => operations.submitMembership(carrier, { ...freight, coldChain: 'false' }), status(422));
+  const consumerApplication = await operations.submitMembership(customer, { requestedRole: 'CONSUMER', countryCode: 'PH' });
+  const factoryApplication = await operations.submitMembership(supplier, manufacturer);
+  const carrierApplication = await operations.submitMembership(carrier, freight);
   assert.equal(consumerApplication.status, 'APPROVED');
   assert.equal(factoryApplication.status, 'PENDING');
   assert.equal(carrierApplication.status, 'PENDING');
@@ -64,45 +64,45 @@ test('the three tiers persist relevant screening checks without recording a manu
     ['PRODUCTION_CAPACITY_VALID', 'QUALITY_CONTROLS_PROVIDED', 'COMPLIANCE_REFERENCE_PROVIDED']);
   assert.deepEqual(carrierApplication.screening.checks.slice(-3),
     ['TRANSPORT_REGIONS_PROVIDED', 'WAREHOUSING_PROVIDED', 'COLD_CHAIN_DECLARED']);
-  assert.ok(operations.listMemberships(reviewer).every(record => record.verificationConfirmed === false));
-  assert.deepEqual(operations.listMemberships(carrier), [carrierApplication]);
+  assert.ok((await operations.listMemberships(reviewer)).every(record => record.verificationConfirmed === false));
+  assert.deepEqual(await operations.listMemberships(carrier), [carrierApplication]);
   assert.equal(db.prepare("SELECT count(*) AS count FROM event_outbox WHERE event_type = 'MembershipSubmitted'").get().count, 3);
 });
 
-test('submission replays are scoped to the applicant and rejected applications can be resubmitted', t => {
+test('submission replays are scoped to the applicant and rejected applications can be resubmitted', async t => {
   const { db, operations, reviewer } = fixture(t);
   const applicant = user(db, 'applicant');
   const other = user(db, 'other-applicant');
   const body = { ...manufacturer, idempotencyKey: 'apply-001' };
-  const original = operations.submitMembership(applicant, body);
-  assert.deepEqual(operations.submitMembership(applicant, { ...body, countryCode: 'VN' }), original);
-  assert.throws(() => operations.submitMembership(applicant, { ...body, productionCapacity: 9 }), status(409));
-  assert.notEqual(operations.submitMembership(other, body).id, original.id);
+  const original = await operations.submitMembership(applicant, body);
+  assert.deepEqual(await operations.submitMembership(applicant, { ...body, countryCode: 'VN' }), original);
+  await assert.rejects(() => operations.submitMembership(applicant, { ...body, productionCapacity: 9 }), status(409));
+  assert.notEqual((await operations.submitMembership(other, body)).id, original.id);
   assert.throws(() => db.prepare(`INSERT INTO membership_submission_keys (applicant_id, request_key, request_hash, application_id)
     VALUES (?, ?, ?, ?)`).run(other.id, 'cross-owner', 'a'.repeat(64), original.id), /FOREIGN KEY constraint failed/);
-  const rejection = operations.reviewMembership(reviewer, original.id, { decision: 'REJECTED', note: 'Clarify capacity.' });
-  assert.deepEqual(operations.submitMembership(applicant, body), rejection);
-  const corrected = operations.submitMembership(applicant, { ...body, idempotencyKey: 'apply-002', productionCapacity: 9 });
+  const rejection = await operations.reviewMembership(reviewer, original.id, { decision: 'REJECTED', note: 'Clarify capacity.' });
+  assert.deepEqual(await operations.submitMembership(applicant, body), rejection);
+  const corrected = await operations.submitMembership(applicant, { ...body, idempotencyKey: 'apply-002', productionCapacity: 9 });
   assert.notEqual(corrected.id, original.id);
   assert.equal(corrected.productionCapacity, 9);
-  assert.equal(operations.listMemberships(applicant).length, 2);
+  assert.equal((await operations.listMemberships(applicant)).length, 2);
 });
 
-test('business approval requires reviewer attestation and revokes only sessions shifting roles', t => {
+test('business approval requires reviewer attestation and revokes only sessions shifting roles', async t => {
   const { db, operations, reviewer } = fixture(t);
   const applicant = user(db, 'applicant');
   const insertSession = db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)');
   insertSession.run('before-approval', applicant.id, Date.now() + 60_000);
   insertSession.run('reviewer-session', reviewer.id, Date.now() + 60_000);
   const countSessions = id => db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?').get(id).count;
-  const application = operations.submitMembership(applicant, manufacturer);
-  assert.throws(() => operations.reviewMembership(applicant, application.id, verifiedApproval), status(403));
+  const application = await operations.submitMembership(applicant, manufacturer);
+  await assert.rejects(() => operations.reviewMembership(applicant, application.id, verifiedApproval), status(403));
   for (const verificationConfirmed of [undefined, 'true', false]) {
-    assert.throws(() => operations.reviewMembership(reviewer, application.id, { decision: 'APPROVED', verificationConfirmed }), status(422));
+    await assert.rejects(() => operations.reviewMembership(reviewer, application.id, { decision: 'APPROVED', verificationConfirmed }), status(422));
   }
-  assert.equal(operations.listMemberships(applicant)[0].status, 'PENDING');
+  assert.equal((await operations.listMemberships(applicant))[0].status, 'PENDING');
   assert.equal(countSessions(applicant.id), 1);
-  const approval = operations.reviewMembership(reviewer, application.id, verifiedApproval);
+  const approval = await operations.reviewMembership(reviewer, application.id, verifiedApproval);
   assert.equal(approval.verificationConfirmed, true);
   const audit = db.prepare('SELECT reviewer_id, reviewed_at, status FROM membership_applications WHERE id = ?').get(application.id);
   assert.equal(audit.reviewer_id, reviewer.id);
@@ -111,15 +111,16 @@ test('business approval requires reviewer attestation and revokes only sessions 
   assert.equal(countSessions(applicant.id), 0);
   assert.equal(countSessions(reviewer.id), 1);
   assert.equal(db.prepare('SELECT role FROM users WHERE id = ?').get(applicant.id).role, 'MANUFACTURER');
+  await assert.rejects(() => operations.submitMembership(applicant, freight), status(409));
   insertSession.run('after-approval', applicant.id, Date.now() + 60_000);
-  const renewal = operations.submitMembership({ ...applicant, role: 'MANUFACTURER' }, manufacturer);
-  operations.reviewMembership(reviewer, renewal.id, verifiedApproval);
+  const renewal = await operations.submitMembership({ ...applicant, role: 'MANUFACTURER' }, manufacturer);
+  await operations.reviewMembership(reviewer, renewal.id, verifiedApproval);
   assert.equal(countSessions(applicant.id), 1);
   const events = db.prepare("SELECT payload FROM event_outbox WHERE event_type = 'MembershipSubmitted'").all();
   assert.ok(events.every(({ payload }) => !payload.includes(manufacturer.complianceReference)));
 });
 
-test('the screening migration preserves recorded decisions and checks older pending applications at approval', t => {
+test('the screening migration preserves recorded decisions and checks older pending applications at approval', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   const apply = filename => db.exec(readFileSync(new URL(`../db/${filename}`, import.meta.url), 'utf8'));
@@ -139,18 +140,18 @@ test('the screening migration preserves recorded decisions and checks older pend
     freight.transportRegions, 0, freight.warehousing, 'PENDING', null, createdAt);
   apply('005-membership-screening.sql');
   const operations = createOperations(db);
-  const legacy = operations.listMemberships(customer)[0];
+  const [legacy] = await operations.listMemberships(customer);
   assert.equal(legacy.status, 'APPROVED');
   assert.equal(legacy.screening, null);
-  assert.equal(operations.listMemberships(carrier)[0].screening, null);
-  const approved = operations.reviewMembership(reviewer, 'legacy-freight', verifiedApproval);
+  assert.equal((await operations.listMemberships(carrier))[0].screening, null);
+  const approved = await operations.reviewMembership(reviewer, 'legacy-freight', verifiedApproval);
   assert.equal(approved.verificationConfirmed, true);
   assert.equal(approved.screening.version, 1);
   assert.ok(approved.screening.checks.includes('COLD_CHAIN_DECLARED'));
-  assert.throws(() => operations.reviewMembership(reviewer, 'legacy-invalid', verifiedApproval), status(422));
-  assert.equal(operations.reviewMembership(reviewer, 'legacy-invalid', {
+  await assert.rejects(() => operations.reviewMembership(reviewer, 'legacy-invalid', verifiedApproval), status(422));
+  assert.equal((await operations.reviewMembership(reviewer, 'legacy-invalid', {
     decision: 'REJECTED', note: 'Supply a valid country or territory code.'
-  }).status, 'REJECTED');
+  })).status, 'REJECTED');
   assert.equal(db.prepare('SELECT role FROM users WHERE id = ?').get(invalidCarrier.id).role, 'CONSUMER');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 });

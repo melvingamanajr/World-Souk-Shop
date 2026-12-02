@@ -44,25 +44,27 @@ flowchart LR
     SQLite --> Outbox[Transactional event outbox]
 ```
 
-The browser uses native HTML, CSS, and JavaScript. The Node server uses SQLite in WAL mode and checks migration checksums on startup. Prepared statements, role- and record-level authorization, hashed session tokens, scrypt passwords, same-origin mutation checks, and security headers provide the local application controls. The API uses a single process, one currency, and a durable local data directory. The [production data design](infra/README.md) includes PostgreSQL migrations with materialized reporting views and describes the Kafka delivery and cloud integration contract.
+The browser uses native HTML, CSS, and JavaScript. The Node API shares its identity, commerce, and operations code across both database engines. The loopback demo uses SQLite in WAL mode. Set `WSS_POSTGRES_URL` on a non-demo service to use PostgreSQL for sessions, inventory, orders, and the event outbox. Prepared statements, role and record authorization, scrypt passwords, same-origin mutation checks, and security headers protect both modes. [PostgreSQL API setup](infra/README.md#postgresql-api)
 
-Phase 1 adds a Kafka relay, a [Terraform foundation](infra/terraform/README.md) for private EKS and MSK IAM, and a [Helm pilot](infra/eks/README.md). Run the application and relay against one SQLite database, or give an independent worker a PostgreSQL outbox. [Kafka setup](infra/README.md#kafka-event-delivery)
+Phase 1 adds a Kafka relay, a [Terraform foundation](infra/terraform/README.md) for private EKS and MSK IAM, and a [Helm pilot](infra/eks/README.md). In SQLite mode the API and relay share a local file. In PostgreSQL mode the API and relay use separate database logins and run as independent workloads. [Kafka setup](infra/README.md#kafka-event-delivery)
 
 | Setting | Default |
 | --- | --- |
 | `WSS_HOST` | `127.0.0.1`. Demo mode requires loopback. |
 | `WSS_PORT` | `3000` |
 | `WSS_DB` | `data/demo.sqlite` in demo mode and `data/world-souk.sqlite` otherwise |
+| `WSS_POSTGRES_URL` | PostgreSQL URL from a secret manager. Selects PostgreSQL for the non-demo API, operator commands, and the relay process. |
+| `WSS_POSTGRES_CA_FILE` | Optional provider CA bundle for PostgreSQL TLS verification. |
 | `WSS_COMMISSION_BPS` | `800` basis points |
 | `WSS_PUBLIC_ORIGIN` | Required to be HTTPS when running the non-demo service beyond loopback. Supply the exact browser origin and terminate TLS at the reverse proxy. |
 | `WSS_OPERATOR_MFA_KEY` | Base64-encoded 32-byte key from the environment's secret manager. Required for the HTTPS deployment and for explicitly enforced MFA. |
 | `WSS_REQUIRE_ADMIN_MFA` | Set to `1` to enforce operator MFA on a local non-demo service. The API enforces MFA automatically when configured with an HTTPS public origin. |
 
-`npm start` launches the non-demo service. It starts with an empty catalog on a fresh database. Simulated checkout and demo identities are disabled in this mode.
+`npm start` launches the non-demo service. It starts with an empty catalog on a fresh database. Simulated checkout and demo identities are disabled in this mode. The SQLite demo launcher keeps using its local demo file.
 
 ## Authentication and membership
 
-Provision the first operator from a terminal with access to the non-demo database. Use the same `WSS_DB` setting as the application. Substitute the operator's real name and email. The command prompts twice for the password with terminal echo disabled. For service installation, `--password-stdin` accepts input from a local secrets manager.
+Provision the first operator from a terminal with access to the non-demo database. Use the same database connection settings as the application. Substitute the operator's real name and email. The command prompts twice for the password with terminal echo disabled. For service installation, `--password-stdin` accepts input from a local secrets manager.
 
 ```sh
 npm run admin:bootstrap -- --email operator@example.test --name "Marketplace Operator"
@@ -93,7 +95,7 @@ The tests exercise the HTTP API and domain invariants, including checkout retrie
 
 The backup command makes an online SQLite snapshot, validates integrity and foreign keys, and creates a new file on a filesystem supporting hard links. Use a new destination filename. Restore to a fresh database path, verify the backup, then point `WSS_DB` at it during the maintenance window. Treat database and backup contents as sensitive because they contain account and delivery details.
 
-The Dockerfile runs the service as a non-root user with a persistent volume. The `outbox` build target includes the separately locked Kafka runtime dependencies. CI runs Node tests on Windows and Linux and defines checks for containers, PostgreSQL migrations, Kafka delivery, and Terraform plans using a mocked provider.
+The Dockerfile runs the API as a non-root user and includes the PostgreSQL driver. The `outbox` build target also includes the locked Kafka dependencies. CI runs Node tests on Windows and Linux and defines checks for containers, two API replicas on PostgreSQL 16, Kafka delivery, Terraform with a mocked provider, and Helm rendering.
 
 ```sh
 docker build -t world-souk .
@@ -105,7 +107,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v world-souk:/data \
 
 | Increment | Acceptance criteria |
 | --- | --- |
-| **Production data and delivery** | Connect the application to PostgreSQL, verify concurrent inventory and retry behavior against it, and exercise reporting refresh, recovery, and load targets. Plan and provision the Terraform foundation in the designated AWS account, then verify the relay with live MSK. |
+| **Production data and delivery** | Plan and provision the Terraform foundation in the designated AWS account. Verify cloud PostgreSQL, live MSK, operational recovery and reporting refresh, and throughput at expected traffic. Import any existing non-demo data as a separate validated migration. |
 | **Commerce and freight providers** | Reconcile provider authorization, capture, failed captures, refunds, rebates, and payouts. Integrate approved 3PLs, estimate shipping and landed cost per destination, and validate customs, duties, tax invoices, and shipment SLAs for each launch corridor. |
 | **Regional pilot** | Onboard and verify real factories and carriers in the first operating corridor. Confirm the legal entity, contracts, consumer disclosures, currency and settlement rules, and escalation contacts per market. Treat the proposal's forecasts as planning assumptions. |
 | **Release assurance** | Verify production MFA enrollment and password recovery procedures. Verify privacy request fulfillment, retention, backup restoration, PCI obligations, service security, keyboard and screen-reader operation, contrast, and horizontal reflow before using real accounts or payment data. |

@@ -171,7 +171,7 @@ test('operators need enrolled MFA and a valid second factor before receiving an 
   assert.equal(unregistered.cookie, undefined);
 
   const mfa = createOperatorMfa(db, { key: operatorMfaKey, clock: () => 59000 });
-  const { recoveryCodes } = mfa.enroll(operator.id, { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', code: '287082' });
+  const { recoveryCodes } = await mfa.enroll(operator.id, { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', code: '287082' });
   const challenge = await login();
   assert.equal(challenge.response.status, 401);
   assert.equal(challenge.body.error.code, 'MFA_REQUIRED');

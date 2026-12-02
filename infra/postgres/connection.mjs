@@ -31,13 +31,14 @@ export function postgresConnectionOptions(env = process.env) {
     catch { throw new Error('Unable to read WSS_POSTGRES_CA_FILE.'); }
   }
   return { host, port, user, password, database, ssl, application_name: 'world-souk-outbox',
+    options: '-c search_path=pg_catalog,wss -c timezone=UTC',
     max: 4, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30000, statement_timeout: 15000 };
 }
 
-export async function openPostgresPool(env = process.env) {
+export async function openPostgresPool(env = process.env, applicationName = 'world-souk-outbox') {
   const options = postgresConnectionOptions(env);
   const { Pool } = await import('pg');
-  const pool = new Pool(options);
+  const pool = new Pool({ ...options, application_name: applicationName });
   pool.on('error', error => console.error(JSON.stringify({ event: 'postgres.idle_connection_error', code: error.code ?? 'PG_CONNECTION' })));
   return pool;
 }

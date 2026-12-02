@@ -9,7 +9,8 @@
   "scripts": {
     "migrate": "node migrate.mjs",
     "test": "node --test connection.test.mjs",
-    "test:integration": "node outbox-smoke.mjs"
+    "test:integration": "node outbox-smoke.mjs",
+    "test:api": "node api-smoke.mjs"
   },
   "dependencies": {
     "pg": "8.23.0"

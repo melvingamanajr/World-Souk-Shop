@@ -1,6 +1,5 @@
-import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { openDatabase } from '../src/database.mjs';
+import { openConfiguredStore } from '../src/data-store.mjs';
 import { bootstrapAdministrator } from '../src/identity.mjs';
 import { promptHidden } from './terminal-secret.mjs';
 
@@ -21,17 +20,17 @@ async function readPassword(input, output, useStdin) {
   return password;
 }
 
-let db;
+let connection;
 try {
   const { values } = parseArgs({ options: { email: { type: 'string' }, name: { type: 'string' }, 'password-stdin': { type: 'boolean' } } });
   if (!values.email || !values.name) throw new Error('Usage: npm run admin:bootstrap -- --email <email> --name <operator name> [--password-stdin]');
   const password = await readPassword(process.stdin, process.stderr, values['password-stdin']);
-  db = openDatabase(resolve(process.env.WSS_DB ?? 'data/world-souk.sqlite'));
-  const result = await bootstrapAdministrator(db, { email: values.email, name: values.name, password });
+  connection = await openConfiguredStore();
+  const result = await bootstrapAdministrator(connection.store, { email: values.email, name: values.name, password });
   console.log(`Administrator account created (${result.id}). Sign in with the configured email and password.`);
 } catch (error) {
   console.error(`Administrator bootstrap failed. ${error.message}`);
   process.exitCode = 1;
 } finally {
-  db?.close();
+  await connection?.close();
 }

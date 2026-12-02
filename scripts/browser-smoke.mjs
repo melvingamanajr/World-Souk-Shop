@@ -31,7 +31,7 @@ const operatorPassword = 'synthetic browser operator password';
 const { server, db } = createApplication({ demo: true, operatorMfaKey, requireAdminMfa: true, logger: { info() {}, error: console.error } });
 db.prepare("INSERT INTO users(id,email,name,password_hash,role) VALUES (?,?,?,?,'ADMIN')")
   .run('browser-operator', operatorEmail, 'Browser Operator', await hashPassword(operatorPassword));
-const { recoveryCodes: [operatorCode] } = createOperatorMfa(db, { key: operatorMfaKey, clock: () => 59000 })
+const { recoveryCodes: [operatorCode] } = await createOperatorMfa(db, { key: operatorMfaKey, clock: () => 59000 })
   .enroll('browser-operator', { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', code: '287082' });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');

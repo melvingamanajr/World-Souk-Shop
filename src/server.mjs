@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createApplication } from './application.mjs';
+import { openConfiguredStore } from './data-store.mjs';
 import { parseOperatorMfaKey } from './operator-mfa.mjs';
 
 const { values } = parseArgs({ options: { demo: { type: 'boolean', default: false } } });
@@ -18,12 +19,18 @@ if (!values.demo && !['127.0.0.1', '::1', 'localhost'].includes(host) && !public
 const requireAdminMfa = !values.demo && (process.env.WSS_REQUIRE_ADMIN_MFA === '1' || Boolean(publicOrigin?.startsWith('https:')));
 const operatorMfaKey = values.demo ? undefined : parseOperatorMfaKey(process.env.WSS_OPERATOR_MFA_KEY);
 if (requireAdminMfa && !operatorMfaKey) throw new Error('Set WSS_OPERATOR_MFA_KEY before enabling operator MFA.');
-const { server, commerce } = createApplication({ filename, demo: values.demo, commissionBps, publicOrigin, operatorMfaKey, requireAdminMfa });
+const configured = values.demo ? undefined : await openConfiguredStore();
+const { server, commerce } = createApplication({ filename, database: configured?.store, demo: values.demo,
+  commissionBps, publicOrigin, operatorMfaKey, requireAdminMfa });
+let expiring;
 const maintenance = setInterval(() => {
-  try { commerce.expirePools(); }
-  catch (error) { console.error('Pool expiration failed', error.code ?? error.name); }
+  expiring ??= commerce.expirePools().catch(error => console.error('Pool expiration failed', error.code ?? error.name))
+    .finally(() => { expiring = undefined; });
 }, 60000);
 maintenance.unref();
-server.once('close', () => clearInterval(maintenance));
+server.once('close', () => {
+  clearInterval(maintenance);
+  void Promise.resolve(expiring).then(() => configured?.close()).catch(error => console.error('Database shutdown failed', error.code ?? error.name));
+});
 server.listen(port, host, () => console.info(`World Souk & Shop is listening at http://${host}:${port}${values.demo ? ' (local demo)' : ''}`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => server.close());
