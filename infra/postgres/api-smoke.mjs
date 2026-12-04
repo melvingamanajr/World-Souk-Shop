@@ -65,6 +65,7 @@ export async function testMarketplaceApi(testEnv) {
     const [api, replica] = services;
     const adminEmail = 'postgres-operator@example.test';
     const { id: operatorId } = await bootstrapAdministrator(api.store, { email: adminEmail, name: 'PostgreSQL Operator', password });
+    await assert.rejects(api.store.prepare('UPDATE users SET email = email WHERE id = ?').run(operatorId), { code: '42501' });
     const mfa = createOperatorMfa(api.store, { key: operatorMfaKey, clock: () => 59000 });
     const { recoveryCodes } = await mfa.enroll(operatorId, { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', code: '287082' });
     const login = (email, otp, expected = 200) => api.call('session/login', { method: 'POST', data: { email, password, otp }, expected });

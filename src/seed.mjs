@@ -31,7 +31,17 @@ const products = [
   ['woven-coaster-set', 'fieldwork-canvas', 'FC-414', 'Woven Coaster Set', 'A set of four tightly woven coasters made from leftover cotton canvas.', 'Kitchen & Dining', 'pack', 250, 850, 680, 8, 620, 104, 4.5],
   ['linen-apron', 'loom-form', 'LF-105', 'Everyday Linen Apron', 'A cross-back linen apron with deep pockets and adjustable ties.', 'Kitchen & Dining', 'throw', 1050, 3200, 2600, 4, 2350, 37, 4.8],
   ['travel-mug', 'kiln-and-clay', 'KC-305', 'Clay Travel Mug', 'A handmade stoneware travel mug with a snug cork sleeve and lid.', 'Kitchen & Dining', 'cups', 880, 2700, 2200, 4, 1950, 31, 4.7],
-  ['folding-laptop-stand', 'kinetic-audio', 'KA-215', 'Foldaway Laptop Stand', 'A lightweight adjustable stand that folds flat for work on the move.', 'Electronics', 'speaker', 1350, 3900, 3150, 4, 2800, 41, 4.6]
+  ['folding-laptop-stand', 'kinetic-audio', 'KA-215', 'Foldaway Laptop Stand', 'A lightweight adjustable stand that folds flat for work on the move.', 'Electronics', 'speaker', 1350, 3900, 3150, 4, 2800, 41, 4.6],
+  ['woven-bath-mat', 'loom-form', 'LF-106', 'Woven Bath Mat', 'A thick cotton bath mat with a low-profile weave and soft natural finish.', 'Home & Living', 'throw', 890, 2700, 2200, 4, 1950, 34, 4.7]
+];
+
+const additionalProducts = [
+  ['stoneware-incense-holder', 'kiln-and-clay', 'KC-306', 'Stoneware Incense Holder', 'A small hand-glazed holder with a shallow ash-catching dish.', 'Home & Living', 'cups', 380, 1200, 950, 6, 850, 56, 4.6],
+  ['linen-napkin-set', 'loom-form', 'LF-107', 'Linen Napkin Set', 'A set of four soft linen napkins with a simple stitched edge.', 'Kitchen & Dining', 'throw', 620, 1900, 1550, 5, 1400, 45, 4.8],
+  ['weekend-wash-bag', 'fieldwork-canvas', 'FC-415', 'Weekend Wash Bag', 'A compact lined canvas wash bag with a water-resistant interior pocket.', 'Bags & Travel', 'pack', 720, 2200, 1800, 5, 1600, 39, 4.6],
+  ['clip-on-reading-light', 'kinetic-audio', 'KA-216', 'Clip-on Reading Light', 'A rechargeable reading light with three brightness settings and a flexible neck.', 'Electronics', 'speaker', 540, 1700, 1350, 6, 1200, 74, 4.5],
+  ['wireless-keyboard', 'kinetic-audio', 'KA-217', 'Compact Wireless Keyboard', 'A low-profile wireless keyboard sized for a tidy desk or travel bag.', 'Electronics', 'speaker', 1620, 4700, 3800, 4, 3450, 26, 4.7],
+  ['ceramic-butter-dish', 'kiln-and-clay', 'KC-307', 'Glazed Butter Dish', 'A lidded stoneware butter dish with a softly speckled cream glaze.', 'Kitchen & Dining', 'cups', 710, 2200, 1800, 4, 1600, 28, 4.8]
 ];
 
 export function seedDemo(db, { localTestAccount } = {}) {
@@ -105,6 +115,16 @@ export function seedDemo(db, { localTestAccount } = {}) {
         product.run(id, manufacturer, sku, title, description, category, `/images/${image}.jpg`, ...rest);
       }
       db.prepare('INSERT INTO demo_seed(version) VALUES (2)').run();
+    }
+    if (!db.prepare('SELECT 1 FROM demo_seed WHERE version = 3').get()) {
+      const product = db.prepare(`INSERT INTO products(id,manufacturer_id,sku,title,description,category,image_url,
+        unit_cost_cents,retail_price_cents,wholesale_price_cents,wholesale_min,group_price_cents,
+        quantity_available,rating,featured,active) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1)
+        ON CONFLICT(id) DO NOTHING`);
+      for (const [id, manufacturer, sku, title, description, category, image, ...rest] of additionalProducts) {
+        product.run(id, manufacturer, sku, title, description, category, `/images/${image}.jpg`, ...rest);
+      }
+      db.prepare('INSERT INTO demo_seed(version) VALUES (3)').run();
     }
     const localUser = db.prepare(`INSERT INTO users(id,email,name,password_hash,role,manufacturer_id,freight_partner_id)
       VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`);

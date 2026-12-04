@@ -79,7 +79,10 @@ try {
     return result.result.value;
   };
   const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
-  const click = selector => evalPage(`${q(selector)}.click()`);
+  const click = async selector => {
+    const result = await evalPage(`(() => { const target = ${q(selector)}; if (!target) return null; target.click(); return true; })()`);
+    if (!result) throw new Error(`Cannot click ${selector}; visible portal: ${await evalPage(`${q('#portal')}.innerText`)}`);
+  };
   const wait = (expression, label) => until(() => evalPage(expression), label);
   const change = (selector, value) => evalPage(`(() => { const item = ${q(selector)}; item.value = ${JSON.stringify(value)}; item.dispatchEvent(new Event('change', {bubbles:true})); })()`);
   async function fill(form, fields) {
@@ -93,7 +96,7 @@ try {
   await command('Runtime.enable');
   await viewport(1440);
   await command('Page.navigate', { url: base });
-  await wait(`document.querySelectorAll('.product-card').length === 4 && ${q('.hero-image')}.naturalWidth > 0`, 'catalog and hero image');
+  await wait(`document.querySelectorAll('.product-card').length === 30 && ${q('.hero-image')}.naturalWidth > 0`, 'catalog and hero image');
   assert.equal(await evalPage(`document.querySelectorAll('.pool-card').length`), 3);
 
   if (process.env.WSS_SCREENSHOT) {
@@ -104,7 +107,7 @@ try {
   await command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
   assert.equal(await evalPage(`document.activeElement.className`), 'skip-link');
   await change('#category-filter', 'Electronics');
-  await wait(`document.querySelectorAll('.product-card').length === 1`, 'category filter');
+  await wait(`[...document.querySelectorAll('.product-card .product-category')].length > 0 && [...document.querySelectorAll('.product-card .product-category')].every(item => item.textContent.trim() === 'Electronics')`, 'category filter');
   await click('#language-toggle');
   assert.equal(await evalPage('document.documentElement.lang'), 'zh-CN');
   assert.match(await evalPage(`${q('.product-card h3')}.textContent`), /Orbit 便携音箱/);
@@ -129,7 +132,7 @@ try {
   await click('[data-action=switch-role]');
   await click('[data-id=ADMIN][data-action=demo-role]');
   await wait(q('form[data-form=create-shipment]') + ' !== null', 'operations freight workspace');
-  await evalPage(`${q('[name=waybill]')}.value = 'WSS-SMOKE-1'; ${q('[name=regionCode]')}.value = 'APAC'`);
+  await evalPage(`${q('[name=waybill]')}.value = 'WSS-SMOKE-1'; ${q('[name=regionCode]')}.value = 'APAC'; ${q('[name=freightPartnerId]')}.value = 'demo-carrier'`);
   await click('form[data-form=create-shipment] button[type=submit]');
   await wait(q('[data-action=shipment-detail]') + ' !== null', 'shipment assignment');
   await click('#signin-button');

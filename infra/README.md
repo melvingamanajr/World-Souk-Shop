@@ -23,7 +23,7 @@ After migration, provision a dedicated runtime login. From an authenticated migr
 psql -v ON_ERROR_STOP=1 -v api_role=wss_api --file infra/postgres/api-grants.sql
 ```
 
-Supply that login's `WSS_POSTGRES_URL` to `npm start`, `admin:bootstrap`, and `admin:mfa`. Use a separate login in the relay's `WSS_POSTGRES_URL`. Each process connects to the same migrated database. Runtime readiness checks for the marketplace schema, and migration privileges belong to the release job. PostgreSQL TLS settings are shared by the API and relay. [Connection settings](#postgresql-outbox)
+Supply that login's `WSS_POSTGRES_URL` to `npm start`, `admin:bootstrap`, and `admin:mfa`. The API grants only the column updates used by its workflows; the PostgreSQL API smoke test verifies that the runtime login cannot rewrite an account email. Use a separate login in the relay's `WSS_POSTGRES_URL`. Each process connects to the same migrated database. Runtime readiness checks for the marketplace schema, and migration privileges belong to the release job. PostgreSQL TLS settings are shared by the API and relay. [Connection settings](#postgresql-outbox)
 
 Phase 1 serializes short write transactions across API replicas with a PostgreSQL advisory transaction lock. Checkout verifies guarded stock updates, keeps order and commission writes atomic, and records events in that transaction. The database preserves idempotency when a duplicate request arrives at another replica. Load-test before increasing write volume and measure lock wait time when planning more granular locking. [PostgreSQL explicit locking](https://www.postgresql.org/docs/16/explicit-locking.html)
 

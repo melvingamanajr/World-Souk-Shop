@@ -31,7 +31,13 @@ export const demoAccounts = new Map([
   ['FREIGHT_PARTNER', 'demo-freight'],
   ['ADMIN', 'demo-admin']
 ]);
-const isDemoAccount = id => Array.from(demoAccounts.values()).includes(id);
+const builtInDemoIds = new Set(demoAccounts.values());
+const localTestAccountIds = new Set([
+  'local-test-shopper', 'local-test-seller', 'local-test-freight', 'local-test-admin'
+]);
+const isDemoAccount = id => builtInDemoIds.has(id) || localTestAccountIds.has(id);
+const isBuiltInDemoAccount = id => builtInDemoIds.has(id);
+const isLocalTestAccount = id => localTestAccountIds.has(id);
 
 const publicUser = ({ id, name, email, role, manufacturer_id, freight_partner_id }) => ({
   id, name, email, role, manufacturerId: manufacturer_id, freightPartnerId: freight_partner_id
@@ -177,7 +183,7 @@ export function createIdentity(database, { secureCookies, demo, clock = Date.now
       if (typeof body.password !== 'string' || body.password.length > maxPasswordLength) throw invalidCredentials();
       const key = await claimAttempt(email);
       const row = await userByEmail.get(email);
-      const account = row && !isDemoAccount(row.id) ? row : null;
+      const account = row && (!isDemoAccount(row.id) || (demo && isLocalTestAccount(row.id))) ? row : null;
       const checked = await passwordMatches(body.password, account?.password_hash);
       if (!checked.valid || !account) {
         if (account) await audit(db, account.id, 'SIGN_IN_FAILED');
@@ -232,7 +238,7 @@ export function createIdentity(database, { secureCookies, demo, clock = Date.now
       });
     },
     async changePassword(req, user, body) {
-      if (isDemoAccount(user.id)) throw new HttpError(403, 'Create your own account to change a password.');
+      if (isBuiltInDemoAccount(user.id)) throw new HttpError(403, 'Create your own account to change a password.');
       const next = passwordInput(body.newPassword);
       if (typeof body.currentPassword !== 'string' || body.currentPassword.length > maxPasswordLength) throw invalidCredentials();
       if (next === body.currentPassword) throw new HttpError(422, 'Choose a different password.');

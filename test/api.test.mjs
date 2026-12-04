@@ -54,7 +54,7 @@ test('storefront, catalogue, guarded roles and per-user records work over HTTP',
   }
   assert.equal((await request('/healthz')).body.status, 'ok');
   assert.equal((await request('/readyz')).body.status, 'ready');
-  assert.equal((await request('/api/categories')).body.length, 4);
+  assert.equal((await request('/api/categories')).body.length, 5);
   assert.equal((await request('/api/catalog?q=shenzhen')).body[0].id, 'orbit-speaker');
   assert.deepEqual((await request('/api/catalog?q=%25')).body, []);
   assert.equal((await request('/api/orders')).response.status, 401);

@@ -11,6 +11,7 @@
     "backup": "node scripts/backup.mjs",
     "admin:bootstrap": "node scripts/bootstrap-admin.mjs",
     "admin:mfa": "node scripts/enroll-operator-mfa.mjs",
+    "perf:smoke": "node scripts/performance-smoke.mjs",
     "outbox": "node src/outbox-worker.mjs",
     "outbox:status": "node src/outbox-worker.mjs --status"
   }

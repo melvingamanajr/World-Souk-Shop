@@ -68,6 +68,7 @@ jobs:
         run: |
           npm ci --prefix infra/postgres --ignore-scripts
           npm ci --prefix infra/kafka --ignore-scripts
+          npm run patch:kafkajs --prefix infra/kafka
       - name: Verify both relay backends against Kafka
         env:
           WSS_POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres

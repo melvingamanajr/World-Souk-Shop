@@ -20,7 +20,9 @@ COPY infra/postgres/connection.mjs infra/postgres/transaction.mjs infra/postgres
 
 FROM postgres AS outbox
 COPY infra/kafka/package.json infra/kafka/package-lock.json ./infra/kafka/
+COPY infra/kafka/apply-kafkajs-fix.mjs ./infra/kafka/
 RUN npm ci --prefix infra/kafka --omit=dev --ignore-scripts
+RUN npm run patch:kafkajs --prefix infra/kafka
 COPY infra/kafka/transport.mjs ./infra/kafka/
 USER node
 VOLUME ["/data"]

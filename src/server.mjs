@@ -20,8 +20,12 @@ const requireAdminMfa = !values.demo && (process.env.WSS_REQUIRE_ADMIN_MFA === '
 const operatorMfaKey = values.demo ? undefined : parseOperatorMfaKey(process.env.WSS_OPERATOR_MFA_KEY);
 if (requireAdminMfa && !operatorMfaKey) throw new Error('Set WSS_OPERATOR_MFA_KEY before enabling operator MFA.');
 const configured = values.demo ? undefined : await openConfiguredStore();
+const logger = {
+  info: process.env.WSS_QUIET_REQUEST_LOGS === '1' ? () => {} : console.info.bind(console),
+  error: console.error.bind(console)
+};
 const { server, commerce } = createApplication({ filename, database: configured?.store, demo: values.demo,
-  commissionBps, publicOrigin, operatorMfaKey, requireAdminMfa });
+  commissionBps, publicOrigin, operatorMfaKey, requireAdminMfa, logger });
 let expiring;
 const maintenance = setInterval(() => {
   expiring ??= commerce.expirePools().catch(error => console.error('Pool expiration failed', error.code ?? error.name))

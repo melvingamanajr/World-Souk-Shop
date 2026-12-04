@@ -12,7 +12,7 @@ From the project folder on Windows, use the launcher. It looks for Node.js 24.12
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\start-demo.ps1
 ```
 
-With Node.js 24.12+ on your path, the equivalent command is `npm run demo`. There are no packages to install. Open [the local marketplace](http://127.0.0.1:3000) and select **Sign in**. The local demo seeds 24 sample products and four sign-in accounts: shopper, manufacturer, freight partner, and administrator. Copy `.env.example` to `.env`, set a private password of at least 15 characters for each account, and sign in with those email/password pairs. The role switcher for the built-in demo accounts remains available. Use `-Port 3100` on the Windows launcher if port 3000 is in use.
+With Node.js 24.12+ on your path, the equivalent command is `npm run demo`. There are no packages to install. Open [the local marketplace](http://127.0.0.1:3000) and select **Sign in**. The local demo seeds 30 sample products across home, kitchen, electronics, bags, and accessories, plus four sign-in accounts: shopper, manufacturer, freight partner, and administrator. Copy `.env.example` to `.env`, set a private password of at least 15 characters for each account, and sign in with those email/password pairs. The role switcher for the built-in demo accounts remains available. Use `-Port 3100` on the Windows launcher if port 3000 is in use.
 
 | Role | Workflow |
 | --- | --- |
@@ -59,6 +59,7 @@ Phase 1 adds a Kafka relay, a [Terraform foundation](infra/terraform/README.md) 
 | `WSS_PUBLIC_ORIGIN` | Required to be HTTPS when running the non-demo service beyond loopback. Supply the exact browser origin and terminate TLS at the reverse proxy. |
 | `WSS_OPERATOR_MFA_KEY` | Base64-encoded 32-byte key from the environment's secret manager. Required for the HTTPS deployment and for explicitly enforced MFA. |
 | `WSS_REQUIRE_ADMIN_MFA` | Set to `1` to enforce operator MFA on a local non-demo service. The API enforces MFA automatically when configured with an HTTPS public origin. |
+| `WSS_QUIET_REQUEST_LOGS` | Set to `1` to suppress per-request info logs during local performance smoke runs. Errors remain logged. |
 
 `npm start` launches the non-demo service. It starts with an empty catalog on a fresh database. Simulated checkout and demo identities are disabled in this mode. The SQLite demo launcher keeps using its local demo file.
 
@@ -93,7 +94,11 @@ npm run backup -- data/demo.sqlite data/demo-snapshot.sqlite
 
 The tests exercise the HTTP API and domain invariants, including checkout retries, inventory, pool expiry, referral credits, role isolation, membership screening, account controls, outbox recovery, shipment milestones, remittance settlement, and report reconciliation. To run the Chromium smoke test, set `WSS_BROWSER` to a Chrome or Chromium executable and run `node scripts/browser-smoke.mjs`. It starts an isolated local application, checks keyboard focus, filter and language controls, checkout, order tracking, account controls, membership review, and responsive layout, then stops both processes.
 
+For a short local API response-time smoke run, start the demo with `WSS_QUIET_REQUEST_LOGS=1` to suppress per-request info logs while preserving errors. Then use `npm run perf:smoke -- --duration-ms 10000 --concurrency 10 --path /api/catalog`. Set `WSS_LOAD_URL` to another loopback app URL if needed. The script refuses non-loopback targets and reports request rate, failures, and latency percentiles. This is a development smoke check, not a capacity benchmark or production load test.
+
 The backup command makes an online SQLite snapshot, validates integrity and foreign keys, and creates a new file on a filesystem supporting hard links. Use a new destination filename. Restore to a fresh database path, verify the backup, then point `WSS_DB` at it during the maintenance window. Treat database and backup contents as sensitive because they contain account and delivery details.
+
+See the [release readiness checklist](docs/RELEASE_READINESS.md) for the current prelaunch gates. The [provider integration contract proposal](docs/PROVIDER_INTEGRATION_CONTRACTS.md) describes planned payment, carrier, and password-recovery email boundaries; these providers are not selected or implemented yet.
 
 The Dockerfile runs the API as a non-root user and includes the PostgreSQL driver. The `outbox` build target also includes the locked Kafka dependencies. CI runs Node tests on Windows and Linux and defines checks for containers, two API replicas on PostgreSQL 16, Kafka delivery, Terraform with a mocked provider, and Helm rendering.
 
@@ -108,7 +113,7 @@ docker run --rm -p 127.0.0.1:3000:3000 -v world-souk:/data \
 | Increment | Acceptance criteria |
 | --- | --- |
 | **Production data and delivery** | Plan and provision the Terraform foundation in the designated AWS account. Verify cloud PostgreSQL, live MSK, operational recovery and reporting refresh, and throughput at expected traffic. Import any existing non-demo data as a separate validated migration. |
-| **Commerce and freight providers** | Reconcile provider authorization, capture, failed captures, refunds, rebates, and payouts. Integrate approved 3PLs, estimate shipping and landed cost per destination, and validate customs, duties, tax invoices, and shipment SLAs for each launch corridor. |
+| **Commerce and freight providers** | Select providers and implement the proposed [payment, carrier, and recovery-email contracts](docs/PROVIDER_INTEGRATION_CONTRACTS.md). Reconcile authorization, capture, failed captures, refunds, rebates, and payouts. Integrate approved 3PLs, estimate shipping and landed cost per destination, and validate customs, duties, tax invoices, and shipment SLAs for each launch corridor. |
 | **Regional pilot** | Onboard and verify real factories and carriers in the first operating corridor. Confirm the legal entity, contracts, consumer disclosures, currency and settlement rules, and escalation contacts per market. Treat the proposal's forecasts as planning assumptions. |
 | **Release assurance** | Verify production MFA enrollment and password recovery procedures. Verify privacy request fulfillment, retention, backup restoration, PCI obligations, service security, keyboard and screen-reader operation, contrast, and horizontal reflow before using real accounts or payment data. |
 

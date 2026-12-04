@@ -24,23 +24,33 @@ try {
   });
 
   const relay = createOutboxRelay(db, transport);
-  assert.deepEqual(await relay.runOnce(), { status: 'published', count: 2 });
-  assert.equal(relay.status().pending, 0);
-  const publishedRows = db.prepare(`SELECT id, occurred_at FROM event_outbox WHERE published_at IS NOT NULL ORDER BY sequence`).all();
-  assert.equal(publishedRows.length, 2);
+  assert.equal(relay.status().pending, 2);
 
-  await consumer.connect();
-  await consumer.subscribe({ topic, fromBeginning: true });
   const matched = [];
+  let publishedRows;
+  const groupJoined = Promise.withResolvers();
+  const messagesReceived = Promise.withResolvers();
   let timeout;
-  await new Promise((resolve, reject) => {
-    timeout = setTimeout(() => reject(new Error('Timed out reading the two smoke events from Kafka.')), 20000);
-    consumer.run({ eachMessage: async ({ partition, message }) => {
+  try {
+    timeout = setTimeout(() => messagesReceived.reject(new Error('Timed out reading the two smoke events from Kafka.')), 20000);
+    consumer.on(consumer.events.GROUP_JOIN, groupJoined.resolve);
+    await consumer.connect();
+    await consumer.subscribe({ topic });
+    const running = consumer.run({ eachMessage: async ({ partition, message }) => {
       if (message.key?.toString() !== aggregateId) return;
       matched.push({ partition, event: JSON.parse(message.value.toString()), eventId: message.headers['event-id'].toString() });
-      if (matched.length === 2) resolve();
-    } }).catch(reject);
-  }).finally(() => clearTimeout(timeout));
+      if (matched.length === 2) messagesReceived.resolve();
+    } });
+    running.catch(messagesReceived.reject);
+    await Promise.race([groupJoined.promise, messagesReceived.promise]);
+    assert.deepEqual(await relay.runOnce(), { status: 'published', count: 2 });
+    assert.equal(relay.status().pending, 0);
+    publishedRows = db.prepare(`SELECT id, occurred_at FROM event_outbox WHERE published_at IS NOT NULL ORDER BY sequence`).all();
+    assert.equal(publishedRows.length, 2);
+    await messagesReceived.promise;
+  } finally {
+    clearTimeout(timeout);
+  }
 
   assert.equal(matched[0].partition, matched[1].partition);
   for (const [index, result] of matched.entries()) {

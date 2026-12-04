@@ -88,7 +88,7 @@ test('manufacturer operations use paid sales snapshots and enforce inventory own
   await assert.rejects(() => operations.createBatch(manufacturer, batch), status(409));
   const current = await operations.manufacturerDashboard(manufacturer);
   assert.equal(current.batches.length, 1);
-  assert.equal(current.products[0].quantityAvailable, 16);
+  assert.equal(current.products.find(product => product.id === 'linen-throw').quantityAvailable, 16);
   assert.equal(current.reorderAlerts.length, 0);
 });
 
