@@ -5,8 +5,8 @@
   "type": "module",
   "engines": {"node": ">=24.12.0"},
   "scripts": {
-    "start": "node src/server.mjs",
-    "demo": "node src/server.mjs --demo",
+    "start": "node --env-file-if-exists=.env src/server.mjs",
+    "demo": "node --env-file-if-exists=.env src/server.mjs --demo",
     "test": "node --test",
     "backup": "node scripts/backup.mjs",
     "admin:bootstrap": "node scripts/bootstrap-admin.mjs",

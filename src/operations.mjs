@@ -650,4 +650,7 @@ export function seedOperations(db) {
   db.prepare(`INSERT INTO freight_partners (id, user_id, name, country, verified)
     SELECT 'demo-carrier', id, 'Meridian Freight Co.', 'Philippines', 1
     FROM users WHERE id = 'demo-freight' ON CONFLICT(id) DO NOTHING`).run();
+  db.prepare(`INSERT INTO freight_partners (id, user_id, name, country, verified)
+    SELECT 'local-test-carrier', id, 'Local Test Freight Co.', 'Philippines', 1
+    FROM users WHERE id = 'local-test-freight' ON CONFLICT(id) DO NOTHING`).run();
 }

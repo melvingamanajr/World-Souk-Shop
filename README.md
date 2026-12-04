@@ -12,7 +12,7 @@ From the project folder on Windows, use the launcher. It looks for Node.js 24.12
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\start-demo.ps1
 ```
 
-With Node.js 24.12+ on your path, the equivalent command is `npm run demo`. There are no packages to install. Open [the local marketplace](http://127.0.0.1:3000), select **Sign in**, and choose a **Demo role**. Use `-Port 3100` on the Windows launcher if port 3000 is in use.
+With Node.js 24.12+ on your path, the equivalent command is `npm run demo`. There are no packages to install. Open [the local marketplace](http://127.0.0.1:3000) and select **Sign in**. The local demo seeds 24 sample products and four sign-in accounts: shopper, manufacturer, freight partner, and administrator. Copy `.env.example` to `.env`, set a private password of at least 15 characters for each account, and sign in with those email/password pairs. The role switcher for the built-in demo accounts remains available. Use `-Port 3100` on the Windows launcher if port 3000 is in use.
 
 | Role | Workflow |
 | --- | --- |

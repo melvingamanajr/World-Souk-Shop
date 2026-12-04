@@ -101,7 +101,7 @@ async function staticFile(req, res, pathname) {
 }
 
 export function createApplication({ filename, database, demo = false, publicOrigin, commissionBps = 800, logger = console,
-  operatorMfaKey, requireAdminMfa = false } = {}) {
+  operatorMfaKey, requireAdminMfa = false, localTestAccount } = {}) {
   if (demo && database) throw new Error('Use a dedicated SQLite file for the loopback demo.');
   const db = database ?? openDatabase(filename ?? ':memory:');
   const store = asDataStore(db);
@@ -110,7 +110,7 @@ export function createApplication({ filename, database, demo = false, publicOrig
   const referrals = createReferrals(store);
   const operations = operationsModule.createOperations(store);
   if (demo) {
-    seedDemo(db);
+    seedDemo(db, { localTestAccount });
     operationsModule.seedOperations?.(db);
   }
 

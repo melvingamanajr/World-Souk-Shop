@@ -54,7 +54,7 @@ try {
     $env:WSS_DB = Join-Path $projectRoot 'data\demo.sqlite'
     $env:WSS_PUBLIC_ORIGIN = $null
     $ErrorActionPreference = 'Continue'
-    & $runtime 'src\server.mjs' --demo | ForEach-Object { Write-Output $_ }
+    & $runtime '--env-file-if-exists=.env' 'src\server.mjs' --demo | ForEach-Object { Write-Output $_ }
     if ($LASTEXITCODE -ne 0) { throw "World Souk & Shop exited with code $LASTEXITCODE." }
 } finally {
     foreach ($name in $previousEnvironment.Keys) {

@@ -128,6 +128,27 @@ test('demo impersonation and simulated payment are unavailable outside demo mode
   assert.equal((await request('/api/session', { cookie: previousCookie })).body.user, null);
 });
 
+test('local demo shopper can sign in with configured credentials and browse seeded items', async context => {
+  const email = 'shopper-test@example.invalid';
+  const password = 'local-account-test-password-2026';
+  const { request } = await fixture(context, true, { localTestAccount: { localTestEmail: email, localTestPassword: password } });
+  const login = await request('/api/session/login', { method: 'POST', data: { email, password } });
+  assert.equal(login.response.status, 200);
+  assert.equal(login.body.user.email, email);
+  const catalog = await request('/api/catalog');
+  assert.equal(catalog.response.status, 200);
+  assert.ok(catalog.body.length >= 20);
+  for (const account of [
+    ['seller@local.test', 'local-demo-seller-password-2026', 'MANUFACTURER'],
+    ['freight@local.test', 'local-demo-freight-password-2026', 'FREIGHT_PARTNER'],
+    ['admin@local.test', 'local-demo-admin-password-2026', 'ADMIN']
+  ]) {
+    const result = await request('/api/session/login', { method: 'POST', data: { email: account[0], password: account[1] } });
+    assert.equal(result.response.status, 200);
+    assert.equal(result.body.user.role, account[2]);
+  }
+});
+
 test('manufacturers open pools and valid cross-account referrals earn demo credits', async context => {
   const { request, demoSignIn } = await fixture(context);
   const admin = await demoSignIn('ADMIN');
